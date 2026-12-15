@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file>predict.py</file>
+  </qresource>
+</RCC>
