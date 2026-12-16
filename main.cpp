@@ -1,17 +1,23 @@
+#include "editor.h"
+#include "batch_prediction.h"
 #include "dataset.h"
+#include "project_tools.h"
+#include <QCheckBox>
+#include <QDir>
+#include <QFileInfo>
 #include "workbench_queue.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QCloseEvent>
-#include <QCheckBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -28,12 +34,14 @@
 #include <QImageReader>
 #include <QInputDialog>
 #include <QListWidget>
+#include <QLineEdit>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QProgressDialog>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QThread>
 #include <QTimer>
@@ -68,7 +76,7 @@ public:
         setDragMode(ScrollHandDrag);
     }
 
-    bool showImage(const QString &path, const QSize &expected)
+    bool showImage(const Image *image)
     {
         endMiddlePan();
         graphics.clear();
@@ -76,15 +84,13 @@ public:
         rectangles.clear();
         handles.clear();
         frame = {};
-        if (path.isEmpty()) {
+        if (!image) {
             setSceneRect({});
             graphics.setSceneRect({});
             return false;
         }
-        QImageReader reader(path);
-        reader.setAutoTransform(false);
-        const auto pixmap = QPixmap::fromImage(reader.read());
-        const bool valid = !pixmap.isNull() && pixmap.size() == expected;
+        const auto pixmap = QPixmap::fromImage(checkedImage(*image));
+        const bool valid = !pixmap.isNull();
         if (valid)
             graphics.addPixmap(pixmap);
         frame = valid ? QRectF(pixmap.rect()) : QRectF();
@@ -426,7 +432,14 @@ class Window : public QMainWindow {
 public:
     Window()
     {
-        setWindowTitle("YOLO Annotator");
+        setWindowTitle("BoundingFox");
+        if (!settings.contains("migrated")) {
+            QSettings legacy("YoloAnnotator", "YoloAnnotator");
+            for (const auto &key : legacy.allKeys())
+                if (!settings.contains(key))
+                    settings.setValue(key, legacy.value(key));
+            settings.setValue("migrated", true);
+        }
         checkpoint = settings.value("checkpoint").toString();
         python = settings.value("python").toString();
         resize(1250, 800);
@@ -437,18 +450,19 @@ public:
         auto *editMenu = menu->addMenu("Edit");
         auto *modelMenu = menu->addMenu("Model");
         action(projectMenu, "Import Dataset", QKeySequence("Ctrl+I"), [this] {
-            const auto yaml = QFileDialog::getOpenFileName(this, "Open dataset YAML", {}, "YAML (*.yaml *.yml)");
+            const auto yaml = QFileDialog::getOpenFileName(this, "Open dataset YAML", { }, "YAML (*.yaml *.yml)");
             if (yaml.isEmpty())
                 return;
             QFileDialog dialog(this, "Create project database", QFileInfo(yaml).absolutePath());
             dialog.setAcceptMode(QFileDialog::AcceptSave);
             dialog.setFileMode(QFileDialog::AnyFile);
-            dialog.setNameFilters({"All files (*)", "SQLite databases (*.sqlite *.sqlite3 *.db *.sql)"});
+            dialog.setNameFilters({ "All files (*)", "SQLite databases (*.sqlite *.sqlite3 *.db *.sql)" });
             dialog.setDefaultSuffix("sqlite");
             dialog.setOption(QFileDialog::DontConfirmOverwrite);
             if (dialog.exec() == QDialog::Accepted)
                 importDataset(yaml, dialog.selectedFiles().constFirst());
         });
+        action(projectMenu, "Import Video && Autolabel…", { }, [this] { importVideo(); });
         action(projectMenu, "Open Project", QKeySequence::Open, [this] {
             const auto path = QFileDialog::getOpenFileName(this, "Open project database", {}, "SQLite databases (*.sqlite *.sqlite3 *.db *.sql);;All files (*)");
             if (!path.isEmpty())
@@ -463,31 +477,36 @@ public:
             for (const auto &path : paths) {
                 auto *entry = recent->addAction(QString(path).replace('&', "&&"));
                 entry->setEnabled(QFileInfo(path).isFile());
-                connect(entry, &QAction::triggered, this, [this, path] {
-                    guarded([this, path] { openProject(path); });
-                });
+                connect(entry, &QAction::triggered, this,
+                        [this, path] { guarded([this, path] { openProject(path); }); });
             }
         });
+        action(projectMenu, "Dataset overview…", { }, [this] {
+            if (dataset)
+                showStatistics(this, *dataset, images);
+        });
+        action(projectMenu, "Find duplicate images…", { }, [this] { scanDuplicates(); });
+        action(projectMenu, "Nearby video frames…", { }, [this] { nearbyFrames(); });
+        action(projectMenu, "Restore removed images…", { }, [this] { restoreRemoved(); });
+        action(projectMenu, "Relink image folder…", { }, [this] { relink(); });
         action(projectMenu, "Export", QKeySequence("Ctrl+E"), [this] {
             if (!dataset)
                 return;
-            bool ok;
-            const auto path = QInputDialog::getText(this, "Export dataset", "New directory path", QLineEdit::Normal,
-                                                    {}, &ok);
-            if (ok && !path.trimmed().isEmpty()) {
-                const auto source = projectPath;
-                const auto destination = path.trimmed();
-                QString summary;
-                runWithProgress("Export dataset", [&](const Dataset::Progress &progress) {
-                    summary = Dataset(source).exportTo(destination, progress);
-                });
-                if (!summary.isNull())
-                    QMessageBox::information(this, "Export complete", summary);
-            }
+            const auto request = chooseExport(this, *dataset, python);
+            if (!request)
+                return;
+            QString summary;
+            runWithProgress("Export dataset", [&](const Dataset::Progress &progress) {
+                summary = Dataset(projectPath).exportTo(request->destination, progress, request->options);
+            });
+            if (!summary.isNull())
+                QMessageBox::information(this, "Export complete", summary);
         });
-        auto *autoLabel = action(modelMenu, "Autolabel Image", QKeySequence("Ctrl+L"), [this] { autolabel(); });
-        autoLabel->setToolTip("Run the selected local .pt model on the current image.");
-        action(modelMenu, "Autolabel All Images", {}, [this] { autolabelAll(); });
+        action(modelMenu, "Autolabel Image", QKeySequence("Ctrl+L"), [this] { autolabel(Scope::Current); });
+        action(modelMenu, "Autolabel All Images", {}, [this] { autolabel(Scope::All); });
+        action(modelMenu, "Autolabel filtered queue…", {}, [this] { autolabel(Scope::Queue); });
+        action(modelMenu, "Resume unfinished images…", {}, [this] { autolabel(Scope::Resume); });
+        action(modelMenu, "Edit class mapping…", {}, [this] { autolabel(Scope::Map); });
         chooseModelAction = action(modelMenu, "Choose .pt Model", {}, [this] { chooseModel(); });
         approve = action(editMenu, "Approve Box", QKeySequence("Y"), [this] { review(ReviewAction::Approve); });
         reject = action(editMenu, "Reject Box", QKeySequence("N"), [this] { review(ReviewAction::Reject); });
@@ -520,12 +539,16 @@ public:
         });
         deleteBox->setAutoRepeat(false);
         deleteBox->setToolTip("Delete the selected box (Del)");
-        action(editMenu, "Mark Empty", QKeySequence("E"), [this] {
-            if (current() && std::none_of(current()->boxes.begin(), current()->boxes.end(),
-                                          [](const ::Box &box) { return box.origin != "rejected"; }))
-                change([](Image &image) { image.empty = true; });
+        approve->setAutoRepeat(false);
+        reject->setAutoRepeat(false);
+        markEmpty = action(editMenu, "Mark Empty", QKeySequence("E"), [this] {
+            if (current() && std::none_of(current()->boxes.begin(), current()->boxes.end(), [](const ::Box &box) {
+                    return box.origin != "rejected";
+                }))
+                change([](Image &image) { image.empty = image.reviewed = true; });
         });
-        removeImage = action(editMenu, "Remove image from dataset", {}, [this] {
+        markEmpty->setAutoRepeat(false);
+        removeImage = action(editMenu, "Remove image from dataset", { }, [this] {
             if (!current())
                 return;
             const auto name = current()->relative;
@@ -533,14 +556,23 @@ public:
             statusBar()->showMessage(QString("Removed %1 from the dataset. Undo restores it.").arg(name));
         });
         removeImage->setToolTip("Exclude this image from the project and future exports. Undo restores it.");
-        action(editMenu, "Label Issues", {}, [this] {
-            if (!current() || current()->issues.isEmpty()) {
-                QMessageBox::information(this, "Label issues", "No unresolved label issues for this image.");
+        action(editMenu, "Label Issues", { }, [this] { resolveIssues(); });
+        reviewed = action(editMenu, "Toggle reviewed", QKeySequence("R"), [this] {
+            if (!current())
+                return;
+            if (!current()->reviewed
+                && (!current()->issues.isEmpty() || queueModel.pendingImageRows().contains(row())
+                    || ImageQueueModel::isUnlabeled(*current()))) {
+                QMessageBox::information(this, "Review image",
+                                         "Resolve pending boxes and label issues first. "
+                                         "Draw any missing objects or press E to confirm an empty image.");
                 return;
             }
-            if (QMessageBox::question(this, "Discard invalid rows?", current()->issues.join('\n')) == QMessageBox::Yes)
-                change([](Image &image) { image.issues.clear(); });
+            change([](Image &image) { image.reviewed = !image.reviewed; });
         });
+        reviewed->setAutoRepeat(false);
+        reviewed->setCheckable(true);
+        connect(reviewed, &QAction::triggered, this, [this] { reviewed->setChecked(current() && current()->reviewed); });
         undoAction = action(editMenu, "Undo", QKeySequence::Undo, [this] { restore(undo, redo); });
         undoAction->setToolTip("Undo the last edit (Ctrl+Z)");
         redoAction = action(editMenu, "Redo", QKeySequence::Redo, [this] { restore(redo, undo); });
@@ -560,8 +592,23 @@ public:
         connect(&saveTimer, &QTimer::timeout, this, &Window::savePosition);
         connect(queue.verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { saveTimer.start(); });
         refresh(-1);
-        connect(queue.selectionModel(), &QItemSelectionModel::currentChanged, this, [this] { showQueueImage(); });
-        connect(&pendingOnly, &QCheckBox::toggled, this, [this] { refreshQueue(row()); });
+        connect(queue.selectionModel(), &QItemSelectionModel::currentChanged, this,
+                [this](const QModelIndex &, const QModelIndex &previous) {
+                    if (previous.isValid() && filter() == ImageQueueModel::Unlabeled) {
+                        const int oldRow = previous.data(Qt::UserRole).toInt();
+                        if (!ImageQueueModel::isUnlabeled(images[oldRow]))
+                            queueModel.updateImage(oldRow);
+                    }
+                    showQueueImage();
+                });
+        connect(&queueFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
+            confidenceLimit.setVisible(filter() == ImageQueueModel::LowConfidence);
+            refreshQueue(row());
+        });
+        connect(&confidenceLimit, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value) {
+            queueModel.confidenceLimit = value;
+            refreshQueue(row());
+        });
         connect(&boxList, &QListWidget::currentRowChanged, this, [this](int selection) {
             canvas.selected = selection;
             if (current()) {
@@ -585,10 +632,13 @@ public:
                     if (index < 0) {
                         image.boxes.append({category.currentData().toInt(), rect, "manual"});
                         image.empty = false;
+                        if (!replacement.isEmpty())
+                            image.issues.removeOne(replacement);
                     } else {
                         image.boxes[index].rect = rect;
                     }
                 }, false, selectedAfter);
+                replacement.clear();
             });
         };
     }
@@ -596,7 +646,7 @@ public:
     void openProject(const QString &path)
     {
         auto project = std::make_unique<Dataset>(path);
-        auto loaded = project->images();
+        auto loaded = project->images(true, true);
         const auto classes = project->classes();
 
         savePosition();
@@ -605,23 +655,33 @@ public:
         const auto saved = settings.value(positionKey).toMap();
         dataset = std::move(project);
         images = std::move(loaded);
+        queueModel.duplicateIds.clear();
+        queueModel.confidenceLimit = saved.value("confidenceLimit",0.5).toDouble();
+        {
+            const QSignalBlocker block(&confidenceLimit);
+            confidenceLimit.setValue(queueModel.confidenceLimit);
+        }
         undo.clear();
         redo.clear();
         category.clear();
         for (auto it = classes.begin(); it != classes.end(); ++it)
             category.addItem(it.value(), it.key());
         {
-            const QSignalBlocker block(&pendingOnly);
-            pendingOnly.setChecked(saved.value("pendingOnly").toBool());
+            const QSignalBlocker block(&queueFilter);
+            const int legacy = saved.value("pendingOnly").toBool() ? ImageQueueModel::Pending : ImageQueueModel::All;
+            const int selected = saved.value("filter", legacy).toInt();
+            queueFilter.setCurrentIndex(selected >= 0 && selected < ImageQueueModel::Duplicates ? selected : 0);
+            confidenceLimit.setVisible(filter() == ImageQueueModel::LowConfidence);
         }
         refreshQueue(sourceRowForId(saved.value("imageId").toInt()), -1, true);
         scrollToRestore = saved;
         if (isVisible())
             restoreScroll();
 
-        setWindowTitle(QFileInfo(path).fileName() + " — YOLO Annotator");
+        setWindowTitle(QFileInfo(path).fileName() + " — BoundingFox");
         projectName->setText(QFileInfo(path).fileName());
         modelMapping.clear();
+        mappingDigest.clear();
         auto paths = settings.value("recentProjects").toStringList();
         paths.removeAll(projectPath);
         paths.prepend(projectPath);
@@ -656,7 +716,8 @@ private:
         if (!dataset || scrollToRestore)
             return;
         QVariantMap position;
-        position.insert("pendingOnly", pendingOnly.isChecked());
+        position.insert("filter", queueFilter.currentIndex());
+        position.insert("confidenceLimit", queueModel.confidenceLimit);
         if (current())
             position.insert("imageId", current()->id);
         const auto top = queue.indexAt(QPoint(1, 0));
@@ -688,6 +749,8 @@ private:
 
     void setTool(QAction *active)
     {
+        if (active != drawTool)
+            replacement.clear();
         canvas.drawing = active == drawTool;
         canvas.panning = active == panTool;
         for (auto *tool : {selectTool, drawTool, panTool})
@@ -732,11 +795,15 @@ private:
         if (chosen.isEmpty())
             return false;
         const auto trainingPython = QDir::home().filePath("src/pt_install/pytorch_env/bin/python");
-        const auto fallback = QFileInfo(trainingPython).isExecutable()
+        auto fallback = QFileInfo(trainingPython).isExecutable()
             ? trainingPython : QStandardPaths::findExecutable("python3");
+#ifdef Q_OS_WIN
+        if (const auto executable = QStandardPaths::findExecutable("python"); !executable.isEmpty())
+            fallback = executable;
+#endif
         bool ok = false;
         const auto interpreter = QInputDialog::getText(this, "Python environment",
-            "Python executable with Ultralytics and PyTorch", QLineEdit::Normal,
+            "Python executable with Ultralytics, PyTorch and OpenCV", QLineEdit::Normal,
             settings.value("python", fallback).toString(), &ok).trimmed();
         if (!ok || interpreter.isEmpty())
             return false;
@@ -745,14 +812,20 @@ private:
         settings.setValue("checkpoint", checkpoint);
         settings.setValue("python", python);
         modelMapping.clear();
+        mappingDigest.clear();
         updateModelIndicator();
         return true;
+    }
+
+    QString confidenceKey() const
+    {
+        return "modelConfidence/" + QString::fromLatin1(QUrl::toPercentEncoding(QFileInfo(checkpoint).canonicalFilePath()));
     }
 
     std::optional<double> chooseConfidence(const QString &title, const QString &scope)
     {
         const QFileInfo model(checkpoint);
-        const auto key = "modelConfidence/" + QString::fromLatin1(QUrl::toPercentEncoding(model.canonicalFilePath()));
+        const auto key = confidenceKey();
         QInputDialog dialog(this);
         dialog.setWindowTitle(title);
         dialog.setLabelText(QString("Run %1 on %2.\n\nMinimum detection confidence (0–1)")
@@ -770,108 +843,85 @@ private:
         return confidence;
     }
 
-    void autolabel()
+    enum class Scope { Current, All, Queue, Resume, Map };
+
+    void autolabel(Scope scope)
     {
-        if (!current() || ((!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
+        if (!dataset || (scope == Scope::Current && !current())
+            || ((!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
             return;
-        const auto confidence = chooseConfidence("Autolabel image", "the current image");
+        BatchPrediction batch;
+        batch.projectPath = projectPath;
+        batch.resume = scope == Scope::Resume;
+        if (scope == Scope::Current) {
+            batch.snapshot.append(*current());
+        } else if (scope == Scope::Queue) {
+            for (int i = 0; i < queueModel.rowCount(); ++i)
+                batch.snapshot.append(images[queueModel.index(i).data(Qt::UserRole).toInt()]);
+        } else if (scope != Scope::Map) {
+            std::copy_if(images.cbegin(), images.cend(), std::back_inserter(batch.snapshot),
+                         [](const Image &image) { return !image.removed; });
+        }
+        if (batch.snapshot.isEmpty() && scope != Scope::Map)
+            return;
+        const QString title = scope == Scope::Resume ? "Resume autolabeling"
+            : scope == Scope::Map                    ? "Edit class mapping"
+                                                     : "Autolabel";
+        const auto confidence = scope == Scope::Map
+            ? std::optional<double>(0.25)
+            : chooseConfidence(title,
+                               scope == Scope::Resume ? "unfinished images with these settings"
+                                                      : QString("%1 images").arg(batch.snapshot.size()));
         if (!confidence)
             return;
-        const auto source = current()->source;
-        const auto size = current()->size;
-        QJsonDocument predictions;
-        runWithProgress("Run YOLO checkpoint", [&](const Dataset::Progress &progress) {
-            predictions = predict(source, *confidence, progress);
-        });
-        if (predictions.isNull())
-            return;
-        const auto payload = predictions.object();
-        const auto dimensions = payload.value("size").toArray();
-        if (dimensions.size() != 2 || dimensions[0].toInt() != size.height() ||
-            dimensions[1].toInt() != size.width())
-            throw std::runtime_error("Model image dimensions differ from the annotation project.");
-        const auto detections = payload.value("boxes").toArray();
-        if (detections.isEmpty()) {
-            statusBar()->showMessage("No detections from the selected model.");
-            return;
-        }
-        if (!mapClasses(detections))
-            return;
-        const auto previous = location();
-        const auto additions = dataset->addSuggestions(current()->id, size, predictionBoxes(detections, modelMapping));
-        if (!additions.isEmpty()) {
-            const int first = current()->boxes.size();
-            undo.append({*current(), previous});
-            redo.clear();
-            current()->boxes += additions;
-            refreshQueue(previous.imageRow, first, false, previous.imageRow);
-        }
-        statusBar()->showMessage(QString("%1 new pending suggestions").arg(additions.size()));
-    }
-
-    static QVector<::Box> predictionBoxes(const QJsonArray &detections, const QMap<int, int> &mapping)
-    {
-        struct Candidate { ::Box box; double confidence; };
-        QVector<Candidate> candidates;
-        for (const auto &value : detections) {
-            const auto detection = value.toObject();
-            const auto key = detection.value("key").toString();
-            const auto id = mapping.value(detection.value("id").toInt(-1), -1);
-            const auto xyxy = detection.value("xyxy").toArray();
-            if (id < 0 || key.isEmpty() || xyxy.size() != 4)
-                continue;
-            const QRectF rect(QPointF(xyxy[0].toDouble(), xyxy[1].toDouble()),
-                              QPointF(xyxy[2].toDouble(), xyxy[3].toDouble()));
-            if (!rect.isValid())
-                continue;
-            candidates.append({{id, rect, "pending", key}, detection.value("confidence").toDouble()});
-        }
-        std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
-            return a.confidence > b.confidence;
-        });
-        QVector<::Box> additions;
-        for (const auto &candidate : candidates) {
-            const auto &box = candidate.box;
-            const bool overlaps = std::any_of(additions.cbegin(), additions.cend(), [&](const ::Box &other) {
-                return overlapsAtLeast(box.rect, other.rect, 0.5);
-            });
-            if (overlaps)
-                continue;
-            additions.append(box);
-        }
-        return additions;
-    }
-
-    void autolabelAll()
-    {
-        if (!queueModel.totalImages() || ((!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
-            return;
-        const auto confidence = chooseConfidence("Autolabel all images",
-            QString("all %1 images across every split").arg(queueModel.totalImages()));
-        if (!confidence)
-            return;
-        QVector<Image> snapshot;
-        snapshot.reserve(queueModel.totalImages());
-        std::copy_if(images.cbegin(), images.cend(), std::back_inserter(snapshot),
-                     [](const Image &image) { return !image.removed; });
-        const auto path = projectPath;
-        QMap<int, QVector<::Box>> saved;
-        int processed = 0;
-        int skipped = 0;
         QString failure;
         try {
-            runWithProgress("Autolabel all images", [&](const Dataset::Progress &progress) {
-                batchPredict(path, snapshot, *confidence, progress, saved, processed, skipped);
+            runWithProgress(title, [&](const Dataset::Progress &progress) {
+                batch.run(python, checkpoint, *confidence, progress, [&](const QJsonArray &classes) {
+                    QMap<int, int> mapping;
+                    std::exception_ptr mappingFailure;
+                    QMetaObject::invokeMethod(
+                        this,
+                        [&] {
+                            try {
+                                if (mapClasses(classes, batch.modelDigest, scope == Scope::Map) && scope != Scope::Map)
+                                    mapping = modelMapping;
+                            } catch (...) {
+                                mappingFailure = std::current_exception();
+                            }
+                        },
+                        Qt::BlockingQueuedConnection);
+                    if (mappingFailure)
+                        std::rethrow_exception(mappingFailure);
+                    return mapping;
+                });
             });
         } catch (const std::exception &error) {
             failure = QString::fromUtf8(error.what());
         }
-        int added = 0;
-        for (auto entry = saved.cbegin(); entry != saved.cend(); ++entry) {
-            images[sourceRowForId(entry.key())].boxes += entry.value();
-            added += entry.value().size();
+        if (scope == Scope::Map && failure.isEmpty())
+            return;
+        const auto &saved = batch.saved;
+        for (const int id : batch.completed) {
+            auto &image = images[sourceRowForId(id)];
+            ++image.revision;
+            image.runKey = batch.runKey;
+            image.inferenceError = batch.errors.value(id);
+            image.inference = batch.errors.contains(id) ? "error" : batch.noDetections.contains(id) ? "none" : "done";
+            if (saved.contains(id))
+                image.reviewed = false;
         }
-        for (auto *history : {&undo, &redo}) {
+        const int first
+            = scope == Scope::Current && current() && saved.contains(current()->id) ? int(current()->boxes.size()) : -1;
+        if (first >= 0) {
+            undo.append({ *current(), location() });
+            redo.clear();
+        }
+        for (auto entry = saved.cbegin(); entry != saved.cend(); ++entry)
+            images[sourceRowForId(entry.key())].boxes += entry.value();
+        for (auto *history : { &undo, &redo }) {
+            if (scope == Scope::Current)
+                break;
             for (auto &entry : *history) {
                 auto *image = std::get_if<Image>(&entry.state);
                 if (!image)
@@ -881,193 +931,41 @@ private:
                     continue;
                 for (const auto &box : additions.value()) {
                     auto &previous = image->boxes;
-                    if (std::none_of(previous.cbegin(), previous.cend(), [&](const ::Box &item) {
-                            return item.suggestionKey == box.suggestionKey;
-                        }))
+                    if (std::none_of(previous.cbegin(), previous.cend(),
+                                     [&](const ::Box &item) { return item.suggestionKey == box.suggestionKey; }))
                         previous.append(box);
                 }
             }
         }
-        refreshQueue(row(), boxList.currentRow());
-        const auto summary = QString("Processed %1 of %2 images. Saved %3 pending suggestions. Skipped %4 unreadable or changed images.")
-                                 .arg(processed).arg(snapshot.size()).arg(added).arg(skipped);
+        refreshQueue(row(), first >= 0 ? first : boxList.currentRow());
+        const auto summary
+            = QString("Processed %1 of %2 images. Saved %3 pending suggestions. Errors %4. Already complete %5.")
+                  .arg(batch.processed)
+                  .arg(batch.snapshot.size())
+                  .arg(batch.added)
+                  .arg(batch.skipped)
+                  .arg(batch.reused);
         statusBar()->showMessage(summary);
         if (!failure.isEmpty())
             throw std::runtime_error((summary + "\n" + failure).toStdString());
     }
 
-    void batchPredict(const QString &path, const QVector<Image> &snapshot, double confidence,
-                      const Dataset::Progress &progress, QMap<int, QVector<::Box>> &saved,
-                      int &processed, int &skipped)
+    bool mapClasses(const QJsonArray &detections, const QString &digest, bool edit)
     {
-        QFile script(":/predict.py");
-        QTemporaryDir job;
-        if (!job.isValid() || !script.open(QIODevice::ReadOnly))
-            throw std::runtime_error("Cannot prepare local inference.");
-        QFile manifest(job.filePath("images.jsonl"));
-        if (!manifest.open(QIODevice::WriteOnly))
-            throw std::runtime_error(manifest.errorString().toStdString());
-        for (const auto &image : snapshot) {
-            const auto line = QJsonDocument(QJsonArray{image.source}).toJson(QJsonDocument::Compact) + '\n';
-            if (manifest.write(line) != line.size())
-                throw std::runtime_error(manifest.errorString().toStdString());
+        const auto key = positionKey + "/models/" + digest;
+        if (digest != mappingDigest) {
+            mappingDigest = digest;
+            modelMapping.clear();
+            const auto stored = settings.value(key).toMap();
+            for (auto it=stored.cbegin(); it!=stored.cend(); ++it)
+                if (it.value().toInt() < 0 || category.findData(it.value()) >= 0)
+                    modelMapping.insert(it.key().toInt(), it.value().toInt());
         }
-        if (!manifest.flush())
-            throw std::runtime_error(manifest.errorString().toStdString());
-        manifest.close();
-        QFile results(job.filePath("results.jsonl"));
-        if (!results.open(QIODevice::ReadWrite))
-            throw std::runtime_error(results.errorString().toStdString());
-        Dataset project(path);
-        QProcess process;
-        const auto log = job.filePath("python.log");
-        process.setProcessChannelMode(QProcess::MergedChannels);
-        process.setStandardOutputFile(log);
-        process.start(python, {"-c", QString::fromUtf8(script.readAll()), "--batch",
-                              "--conf", QString::number(confidence, 'f', 2),
-                              checkpoint, manifest.fileName(), results.fileName()});
-        if (!process.waitForStarted())
-            throw std::runtime_error(process.errorString().toStdString());
-        QMap<int, int> mapping;
-        bool mapped = false;
-        const auto stop = [&] {
-            if (process.state() != QProcess::NotRunning) {
-                process.kill();
-                process.waitForFinished();
-            }
-        };
-        try {
-            QByteArray buffer;
-            while (true) {
-                const auto stage = QString("Autolabeling %1 images").arg(snapshot.size());
-                if (!progress(processed, stage)) {
-                    stop();
-                    return;
-                }
-                buffer.append(results.readAll());
-                int start = 0;
-                while (true) {
-                    const int end = buffer.indexOf('\n', start);
-                    if (end < 0)
-                        break;
-                    if (!progress(processed, stage)) {
-                        stop();
-                        return;
-                    }
-                    const auto record = QJsonDocument::fromJson(buffer.mid(start, end - start)).object();
-                    start = end + 1;
-                    if (!mapped) {
-                        bool accepted = false;
-                        const auto classes = record.value("classes");
-                        if (!classes.isArray())
-                            throw std::runtime_error("Model did not provide a class list.");
-                        std::exception_ptr mappingFailure;
-                        QMetaObject::invokeMethod(this, [&] {
-                            try {
-                                accepted = mapClasses(classes.toArray());
-                                mapping = modelMapping;
-                            } catch (...) {
-                                mappingFailure = std::current_exception();
-                            }
-                        }, Qt::BlockingQueuedConnection);
-                        if (mappingFailure)
-                            std::rethrow_exception(mappingFailure);
-                        if (!accepted || std::none_of(mapping.cbegin(), mapping.cend(), [](int id) { return id >= 0; })) {
-                            stop();
-                            return;
-                        }
-                        mapped = true;
-                        if (process.write("start\n") < 0)
-                            throw std::runtime_error("Cannot start batch inference.");
-                        process.closeWriteChannel();
-                        continue;
-                    }
-                    const int index = record.value("index").toInt(-1);
-                    if (index < 0 || index != processed || index >= snapshot.size())
-                        throw std::runtime_error("Unexpected image index in model output.");
-                    const auto &image = snapshot[index];
-                    ++processed;
-                    const auto dimensions = record.value("size").toArray();
-                    if (record.contains("error") || dimensions.size() != 2 ||
-                        dimensions[0].toInt() != image.size.height() ||
-                        dimensions[1].toInt() != image.size.width()) {
-                        ++skipped;
-                        continue;
-                    }
-                    const auto detections = record.value("boxes");
-                    if (!detections.isArray())
-                        throw std::runtime_error("Invalid batch model result.");
-                    auto additions = project.addSuggestions(image.id, image.size,
-                        predictionBoxes(detections.toArray(), mapping));
-                    if (!additions.isEmpty())
-                        saved.insert(image.id, std::move(additions));
-                }
-                buffer.remove(0, start);
-                if (process.state() == QProcess::NotRunning && results.atEnd())
-                    break;
-                process.waitForFinished(150);
-            }
-            if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-                QFile details(log);
-                details.open(QIODevice::ReadOnly);
-                details.seek(qMax<qint64>(0, details.size() - 2500));
-                throw std::runtime_error(("Model inference failed.\n" + QString::fromUtf8(details.readAll())).toStdString());
-            }
-            if (!mapped || processed != snapshot.size())
-                throw std::runtime_error("Model stopped before returning all image results.");
-        } catch (...) {
-            stop();
-            throw;
-        }
-    }
-
-    QJsonDocument predict(const QString &source, double confidence, const Dataset::Progress &progress)
-    {
-        QFile script(":/predict.py");
-        QTemporaryDir job;
-        if (!job.isValid() || !script.open(QIODevice::ReadOnly))
-            throw std::runtime_error("Cannot prepare local inference.");
-        const auto output = job.filePath("predictions.json");
-        const auto log = job.filePath("python.log");
-        QProcess process;
-        process.setProcessChannelMode(QProcess::MergedChannels);
-        process.setStandardOutputFile(log);
-        process.start(python, {"-c", QString::fromUtf8(script.readAll()), "--conf",
-                              QString::number(confidence, 'f', 2), checkpoint, source, output});
-        if (!process.waitForStarted())
-            throw std::runtime_error(process.errorString().toStdString());
-        while (process.state() != QProcess::NotRunning) {
-            if (!progress(0, "Running model on current image")) {
-                process.kill();
-                process.waitForFinished();
-                return {};
-            }
-            process.waitForFinished(150);
-        }
-        if (!progress(1, "Model finished"))
-            return {};
-        if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-            QFile details(log);
-            details.open(QIODevice::ReadOnly);
-            details.seek(qMax<qint64>(0, details.size() - 2500));
-            throw std::runtime_error(("Model inference failed.\n" + QString::fromUtf8(details.readAll())).toStdString());
-        }
-        QFile result(output);
-        if (!result.open(QIODevice::ReadOnly))
-            throw std::runtime_error("The model did not write its predictions.");
-        const auto document = QJsonDocument::fromJson(result.readAll());
-        if (!document.isObject() || !document.object().value("boxes").isArray())
-            throw std::runtime_error("The model returned an invalid result.");
-        return document;
-    }
-
-    bool mapClasses(const QJsonArray &detections)
-    {
         QMap<int, QString> unmapped;
         for (const auto &value : detections) {
             const auto detection = value.toObject();
             const int id = detection.value("id").toInt();
-            if (!modelMapping.contains(id))
+            if (edit || !modelMapping.contains(id))
                 unmapped.insert(id, detection.value("name").toString());
         }
         if (unmapped.isEmpty())
@@ -1102,6 +1000,8 @@ private:
                 if (name.compare(entry.value(), Qt::CaseInsensitive) == 0)
                     pick->setCurrentIndex(pick->count() - 1);
             }
+            if (modelMapping.contains(entry.key()))
+                pick->setCurrentIndex(pick->findData(modelMapping.value(entry.key())));
             if (!entry.value().trimmed().isEmpty())
                 pick->addItem(QString("Copy model class: %1").arg(entry.value()), copyClass);
             pick->addItem("Create new class…", createClass);
@@ -1158,6 +1058,10 @@ private:
         }
         for (auto entry = selectedMapping.cbegin(); entry != selectedMapping.cend(); ++entry)
             modelMapping.insert(entry.key(), entry.value());
+        QVariantMap stored;
+        for (auto it=modelMapping.cbegin(); it!=modelMapping.cend(); ++it)
+            stored.insert(QString::number(it.key()), it.value());
+        settings.setValue(key, stored);
         return true;
     }
 
@@ -1204,6 +1108,7 @@ private:
         if (committed) {
             for (auto entry = batch.cbegin(); entry != batch.cend(); ++entry) {
                 auto &image = images[sourceRowForId(entry.key())];
+                ++image.revision;
                 for (auto &box : image.boxes) {
                     if (entry.value().contains(box.suggestionKey))
                         box.origin = rejected ? "rejected" : "pending";
@@ -1224,23 +1129,28 @@ private:
         if (!allPending && (selected < 0 || current()->boxes[selected].origin != "pending"))
             return;
         const auto zoom = canvas.manualZoom();
-        change([&](Image &image) {
-            if (allPending) {
-                for (auto &box : image.boxes) {
-                    if (box.origin == "pending")
-                        box.origin = "rejected";
+        change(
+            [&](Image &image) {
+                if (allPending) {
+                    for (auto &box : image.boxes) {
+                        if (box.origin == "pending")
+                            box.origin = "rejected";
+                    }
+                } else if (decision == ReviewAction::Approve) {
+                    image.boxes[selected].origin = "approved";
+                    image.empty = false;
+                } else {
+                    image.boxes[selected].origin = "rejected";
                 }
-            } else if (decision == ReviewAction::Approve) {
-                image.boxes[selected].origin = "approved";
-                image.empty = false;
-            } else {
-                image.boxes[selected].origin = "rejected";
-            }
-        }, true);
+            },
+            true);
         if (!current())
             return;
         for (int index = 0; index < current()->boxes.size(); ++index) {
-            if (current()->boxes[index].origin == "pending") {
+            const auto &box = current()->boxes[index];
+            if (box.origin == "pending"
+                && (filter() != ImageQueueModel::LowConfidence
+                    || (box.confidence >= 0 && box.confidence < queueModel.confidenceLimit))) {
                 boxList.setCurrentRow(index);
                 if (zoom)
                     canvas.centerReviewBox(current()->boxes[index].rect, *zoom);
@@ -1249,14 +1159,317 @@ private:
         }
     }
 
+    void scanDuplicates()
+    {
+        if (!dataset)
+            return;
+        DuplicateReport result;
+        runWithProgress("Find duplicate images",
+                        [&](const Dataset::Progress &progress) { result = findDuplicates(images, progress); });
+        queueModel.duplicateIds = result.ids;
+        if (!result.ids.isEmpty())
+            queueFilter.setCurrentIndex(ImageQueueModel::Duplicates);
+        refreshQueue(row());
+        QMessageBox::information(
+            this, "Duplicate review",
+            QString(
+                "%1 exact copies · %2 possible near duplicates\nReview the matching images before excluding any.\n\n%3")
+                .arg(result.exact)
+                .arg(result.similar)
+                .arg(result.examples.join('\n')));
+    }
+
+    void relink()
+    {
+        if (!dataset)
+            return;
+        const auto folder
+            = QFileDialog::getExistingDirectory(this, "New root containing the images folder", dataset->root());
+        if (folder.isEmpty())
+            return;
+        const bool legacy
+            = std::any_of(images.cbegin(), images.cend(), [](const Image &image) { return image.digest.isEmpty(); });
+        if (legacy
+            && QMessageBox::question(
+                   this, "Legacy project",
+                   "Some source files were missing during upgrade. Their original contents cannot be verified. "
+                   "Use the selected files as the baseline for those images?",
+                   QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                != QMessageBox::Yes)
+            return;
+        bool linked = false;
+        runWithProgress("Relink images", [&](const Dataset::Progress &progress) {
+            linked = Dataset(projectPath).relocate(folder, progress, legacy);
+        });
+        if (linked)
+            openProject(projectPath);
+    }
+
+    void restoreRemoved()
+    {
+        if (!dataset)
+            return;
+        QStringList names;
+        QVector<int> rows;
+        for (int i = 0; i < images.size(); ++i)
+            if (images[i].removed) {
+                rows.append(i);
+                names.append(images[i].relative);
+            }
+        if (names.isEmpty()) {
+            QMessageBox::information(this, "Removed images", "No images have been removed.");
+            return;
+        }
+        const auto name = QInputDialog::getItem(this, "Restore removed image", "Image", names, 0, false);
+        if (name.isEmpty())
+            return;
+        const int index = rows.at(names.indexOf(name));
+        auto &image = images[index];
+        const auto previous = location();
+        auto restored = image;
+        restored.removed = false;
+        saveChange(image, restored);
+        undo.append({ image, previous });
+        redo.clear();
+        image = restored;
+        queueFilter.setCurrentIndex(ImageQueueModel::All);
+        refreshQueue(index);
+    }
+
+    void resolveIssues()
+    {
+        if (!current() || current()->issues.isEmpty()) {
+            QMessageBox::information(this, "Label issues", "No unresolved label issues on this image.");
+            return;
+        }
+        const auto issue
+            = QInputDialog::getItem(this, "Label issues", "Select an invalid row", current()->issues, 0, false);
+        if (issue.isEmpty())
+            return;
+        QMessageBox box(QMessageBox::Question, "Resolve invalid row", issue, QMessageBox::Cancel, this);
+        auto *draw = box.addButton("Replace by drawing", QMessageBox::AcceptRole);
+        auto *discard = box.addButton("Discard row", QMessageBox::DestructiveRole);
+        box.exec();
+        if (box.clickedButton() == discard)
+            change([&](Image &image) { image.issues.removeOne(issue); });
+        else if (box.clickedButton() == draw) {
+            replacement = issue;
+            setTool(drawTool);
+            statusBar()->showMessage("Draw the replacement box. Changing images cancels the replacement.");
+        }
+    }
+
+    void nearbyFrames()
+    {
+        if (!current() || current()->frame < 0 || dataset->videoSource().isEmpty()) {
+            QMessageBox::information(this, "Nearby frames", "Select a frame in a video project with a linked source.");
+            return;
+        }
+        QString source = dataset->videoSource();
+        if (!QFileInfo(source).isFile())
+            source = QFileDialog::getOpenFileName(this, "Locate original video");
+        if (source.isEmpty() || (python.isEmpty() && !chooseModel()))
+            return;
+        QTemporaryDir job;
+        if (!job.isValid())
+            throw std::runtime_error(job.errorString().toStdString());
+        const auto digest = dataset->videoHash();
+        const int center = current()->frame;
+        QJsonObject result;
+        runWithProgress("Read neighboring frames", [&](const Dataset::Progress &progress) {
+            result = runFrameTool(python, job.path(), source,
+                                  { "--frame", QString::number(center), "--digest", digest }, progress);
+        });
+        if (result.isEmpty())
+            return;
+        QSet<int> existing;
+        for (const auto &image : images)
+            if (!image.removed)
+                existing.insert(image.frame);
+        const int frame = showFrameGrid(this, job.path(), result, existing);
+        if (frame < 0)
+            return;
+        int scene = 1, nearest = -1;
+        for (const auto &image : images)
+            if (image.frame <= frame && image.frame > nearest) {
+                nearest = image.frame;
+                scene = image.scene;
+            }
+        const auto path = job.filePath(QString("images/train/f%1.jpg").arg(frame, 10, 10, QChar('0')));
+        const int id = dataset->addFrame(path, scene, frame);
+        auto loaded = dataset->images(true, true);
+        const auto added
+            = std::find_if(loaded.cbegin(), loaded.cend(), [&](const Image &image) { return image.id == id; });
+        if (added == loaded.cend())
+            throw std::runtime_error("Cannot load added frame. Reopen this project.");
+        images.append(*added);
+        queueFilter.setCurrentIndex(ImageQueueModel::All);
+        refreshQueue(images.size() - 1);
+        statusBar()->showMessage("Frame added for manual review or autolabeling.");
+    }
+
+    void importVideo()
+    {
+        const auto source = QFileDialog::getOpenFileName(
+            this, "Open video", { }, "Videos (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.mts *.ts);;All files (*)");
+        if (source.isEmpty() || ((!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
+            return;
+
+        QDialog dialog(this);
+        dialog.setWindowTitle("Import video and autolabel");
+        auto *form = new QFormLayout(&dialog);
+        const QFileInfo file(source);
+        form->addRow("Video", new QLabel(file.fileName()));
+        auto *model = new QLabel(QFileInfo(checkpoint).fileName());
+        model->setToolTip(checkpoint);
+        form->addRow("Model", model);
+        auto *destination = new QLineEdit(file.dir().filePath(file.completeBaseName() + "-frames"));
+        auto *browse = new QPushButton("Browse…");
+        auto *path = new QHBoxLayout;
+        path->addWidget(destination);
+        path->addWidget(browse);
+        form->addRow("New project folder", path);
+        connect(browse, &QPushButton::clicked, &dialog, [&] {
+            const auto directory = QFileDialog::getExistingDirectory(&dialog, "Choose parent folder",
+                                                                     QFileInfo(destination->text()).absolutePath());
+            if (!directory.isEmpty())
+                destination->setText(QDir(directory).filePath(QFileInfo(destination->text()).fileName()));
+        });
+        const int step = settings.value("video/step", 30).toInt();
+        auto *sampling = new QComboBox;
+        sampling->addItem("Scene and local changes + regular samples", -1);
+        sampling->addItem("Scene and local changes only", 0);
+        sampling->addItem("Every frame", 1);
+        sampling->setCurrentIndex(sampling->findData(step > 1 ? -1 : step));
+        form->addRow("Keep", sampling);
+        auto *interval = new QSpinBox;
+        interval->setRange(2, 100000);
+        interval->setSuffix(" frames");
+        interval->setValue(step > 1 ? step : 30);
+        form->addRow("Sample interval", interval);
+        auto *threshold = new QSpinBox;
+        threshold->setRange(1, 100);
+        threshold->setSuffix("%");
+        threshold->setValue(settings.value("video/threshold", 20).toInt());
+        form->addRow("Scene change threshold", threshold);
+        auto *confidence = new QDoubleSpinBox;
+        confidence->setRange(0, 1);
+        confidence->setSingleStep(0.05);
+        confidence->setValue(settings.value(confidenceKey(), 0.25).toDouble());
+        form->addRow("Minimum confidence", confidence);
+        auto *help = new QLabel;
+        help->setWordWrap(true);
+        form->addRow(help);
+        const auto explain = [=] {
+            const bool all = sampling->currentData().toInt() == 1;
+            interval->setEnabled(sampling->currentData().toInt() == -1);
+            help->setText((all ? QString("Save every decoded frame. This can take a lot of disk space. "
+                                         "The threshold only affects scene numbering.")
+                               : QString("Save each detected scene’s endpoints and local changes between samples. "
+                                         "Lower the threshold for smaller changes. Brief events can still be missed. "
+                                         "Choose Every frame for full coverage."))
+                          + "\n\nThe project uses all model classes. Frames without detections stay available for "
+                            "manual labeling.");
+        };
+        connect(sampling, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, explain);
+        explain();
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText("Import and autolabel");
+        auto *preview = buttons->addButton("Preview…", QDialogButtonBox::ActionRole);
+        connect(preview, &QPushButton::clicked, &dialog, [&] {
+            guarded([&] {
+                QTemporaryDir job;
+                if (!job.isValid())
+                    throw std::runtime_error(job.errorString().toStdString());
+                const int mode = sampling->currentData().toInt();
+                const QStringList args { "--step", QString::number(mode < 0 ? interval->value() : mode), "--threshold",
+                                         QString::number(threshold->value()) };
+                QJsonObject result;
+                runWithProgress("Preview video", [&](const Dataset::Progress &progress) {
+                    result = runFrameTool(python, job.path(), source, args, progress);
+                });
+                if (!result.isEmpty())
+                    showFrameGrid(&dialog, job.path(), result);
+            });
+        });
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            const QFileInfo target(destination->text().trimmed());
+            if (target.fileName().isEmpty() || target.exists() || target.isSymLink() || !target.dir().exists()) {
+                QMessageBox::information(&dialog, "New project folder",
+                                         "Enter a new folder name inside an existing directory.");
+                destination->setFocus();
+                return;
+            }
+            dialog.accept();
+        });
+        dialog.setMinimumWidth(530);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        const int mode = sampling->currentData().toInt();
+        const VideoImport video { source, QFileInfo(destination->text().trimmed()).absoluteFilePath(),
+                                  mode == -1 ? interval->value() : mode, threshold->value() };
+        const double minimum = confidence->value();
+        settings.setValue("video/step", video.step);
+        settings.setValue("video/threshold", video.threshold);
+        settings.setValue(confidenceKey(), minimum);
+        BatchPrediction batch;
+        try {
+            runWithProgress("Import video and autolabel", [&](const Dataset::Progress &progress) {
+                batch.run(python, checkpoint, minimum, progress, { }, &video);
+            });
+        } catch (...) {
+            if (!batch.projectPath.isEmpty())
+                openProject(batch.projectPath);
+            throw;
+        }
+        if (batch.projectPath.isEmpty())
+            return;
+        openProject(batch.projectPath);
+        const int manual = std::count_if(images.cbegin(), images.cend(), ImageQueueModel::isUnlabeled);
+        const auto title = batch.processed == images.size() ? "Video project" : "Autolabeling stopped";
+        const auto summary = QString("Saved %1 of %2 decoded frames from %3 detected scenes.\n"
+                                     "Analyzed %4 frames. Skipped %5. Saved %6 pending suggestions.\n"
+                                     "Use the Unlabeled filter to review %7 frames without boxes.\n\n%8")
+                                 .arg(images.size())
+                                 .arg(batch.decoded)
+                                 .arg(batch.scenes)
+                                 .arg(batch.processed - batch.skipped)
+                                 .arg(batch.skipped)
+                                 .arg(batch.added)
+                                 .arg(manual)
+                                 .arg(batch.projectPath);
+        if (batch.reported > batch.decoded)
+            QMessageBox::warning(this, title,
+                                 QString("The video reports %1 frames. Decoding may have "
+                                         "stopped early. Check the last saved frame.\n\n")
+                                         .arg(batch.reported)
+                                     + summary);
+        else
+            QMessageBox::information(this, title, summary);
+    }
+
     void importDataset(const QString &yaml, const QString &path)
     {
+        const QStringList conventions { "As displayed by the training loader (apply EXIF)",
+                                        "Stored pixels (legacy BoundingFox coordinates)" };
+        const auto choice = QInputDialog::getItem(this, "Image orientation",
+                                                  "For photos with EXIF rotation, which orientation do the labels use?",
+                                                  conventions, 0, false);
+        if (choice.isEmpty())
+            return;
         bool imported = false;
         runWithProgress("Import dataset", [&](const Dataset::Progress &progress) {
-            imported = Dataset::create(path, yaml, progress);
+            imported = Dataset::create(path, yaml, progress, choice == conventions.first());
         });
-        if (imported)
+        if (imported) {
             openProject(path);
+            const auto notes = dataset->notices();
+            if (!notes.isEmpty())
+                QMessageBox::information(this,"Import notes",QString("%1 notices. See Dataset overview for the full list.\n\n%2")
+                                         .arg(notes.size()).arg(notes.mid(0,5).join('\n')));
+        }
     }
 
     void runWithProgress(const QString &title,
@@ -1312,7 +1525,7 @@ private:
         try {
             callback();
         } catch (const std::exception &error) {
-            QMessageBox::critical(this, "YOLO Annotator", QString::fromUtf8(error.what()));
+            QMessageBox::critical(this, "BoundingFox", QString::fromUtf8(error.what()));
         }
     }
 
@@ -1323,6 +1536,11 @@ private:
         item->setShortcut(key);
         connect(item, &QAction::triggered, this, [this, callback] { if (!busy) guarded(callback); });
         return item;
+    }
+
+    ImageQueueModel::Filter filter() const
+    {
+        return static_cast<ImageQueueModel::Filter>(queueFilter.currentIndex());
     }
 
     int row() const
@@ -1336,15 +1554,23 @@ private:
         const auto next = queueModel.index(queue.currentIndex().row() + delta);
         if (next.isValid())
             queue.setCurrentIndex(next);
+        else if (filter() == ImageQueueModel::Unlabeled && current() && !ImageQueueModel::isUnlabeled(*current()))
+            refreshQueue(row());
     }
 
     void showQueueImage(int selected = -1)
     {
+        replacement.clear();
         const auto *image = current();
-        const bool visible = canvas.showImage(image ? image->source : QString(), image ? image->size : QSize());
+        QString error;
+        try {
+            canvas.showImage(image);
+        } catch (const std::exception &failure) {
+            error = QString::fromUtf8(failure.what());
+        }
         refresh(selected);
-        if (image && !visible)
-            statusBar()->showMessage("Image cannot be decoded or its dimensions changed · " + image->source);
+        if (!error.isEmpty())
+            statusBar()->showMessage(error);
     }
 
     void refreshQueue(int preferred, int selected = -1, bool forceLoad = false, int changed = -1)
@@ -1352,9 +1578,9 @@ private:
         const int previous = row();
         const QSignalBlocker block(queue.selectionModel());
         if (changed < 0)
-            queueModel.rebuild(pendingOnly.isChecked());
+            queueModel.rebuild(filter());
         else
-            queueModel.updateImage(changed);
+            queueModel.updateImage(changed, changed == previous && changed == preferred);
         queue.setCurrentIndex(queueModel.nearest(preferred));
         if (row() != preferred)
             selected = -1;
@@ -1375,16 +1601,20 @@ private:
         undoAction->setEnabled(!undo.isEmpty());
         redoAction->setEnabled(!redo.isEmpty());
         removeImage->setEnabled(current() != nullptr);
+        reviewed->setEnabled(current() != nullptr);
+        reviewed->setChecked(current() && current()->reviewed);
+        markEmpty->setEnabled(current() && ImageQueueModel::isUnlabeled(*current()));
         rejectProject->setEnabled(!queueModel.pendingImageRows().isEmpty());
         const auto count = queueModel.rowCount();
         const QLocale locale;
-        queueCount->setText(pendingOnly.isChecked()
+        queueCount->setText(filter() != ImageQueueModel::All
             ? QString("%1 / %2").arg(locale.toString(count), locale.toString(queueModel.totalImages()))
             : locale.toString(count));
         queue.viewport()->update();
         if (!current()) {
             imageTitle->setText(!dataset ? "Open a project or import a dataset"
-                : queueModel.totalImages() ? "No images with pending labels" : "No images in this dataset");
+                : !queueModel.totalImages() ? "No images in this dataset"
+                : filter() == ImageQueueModel::Duplicates ? "Use Project → Find duplicate images" : "No matching images");
             imageTitle->setToolTip({});
             pendingLabel->clear();
             rejectAll->setEnabled(false);
@@ -1404,7 +1634,8 @@ private:
             }
             pending += box.origin == "pending";
             const auto name = category.itemText(category.findData(box.category));
-            auto *item = new QListWidgetItem(name + "\n" + box.origin, &boxList);
+            const auto score = box.confidence < 0 ? QString() : QString(" · %1%").arg(box.confidence * 100, 0, 'f', 1);
+            auto *item = new QListWidgetItem(name + "\n" + box.origin + score, &boxList);
             QPixmap icon(16, 12);
             icon.fill(Qt::transparent);
             QPainter painter(&icon);
@@ -1420,10 +1651,15 @@ private:
         pendingLabel->setText(QString("%1 pending in image").arg(pending));
         if (selected >= boxList.count() || (selected >= 0 && boxList.item(selected)->isHidden()))
             selected = -1;
-        if (selected < 0 && pendingOnly.isChecked()) {
+        if (selected < 0
+            && (filter() == ImageQueueModel::Pending || filter() == ImageQueueModel::LowConfidence
+                || filter() == ImageQueueModel::EmptyConflict)) {
             const auto &boxes = current()->boxes;
-            const auto first = std::find_if(boxes.cbegin(), boxes.cend(),
-                                            [](const Box &box) { return box.origin == "pending"; });
+            const auto first = std::find_if(boxes.cbegin(), boxes.cend(), [this](const ::Box &box) {
+                return box.origin == "pending"
+                    && (filter() != ImageQueueModel::LowConfidence
+                        || (box.confidence >= 0 && box.confidence < queueModel.confidenceLimit));
+            });
             if (first != boxes.cend())
                 selected = int(first - boxes.cbegin());
         }
@@ -1431,9 +1667,11 @@ private:
         if (selected >= 0)
             category.setCurrentIndex(category.findData(current()->boxes[selected].category));
         updateSelection(selected);
-        statusBar()->showMessage(QString("%1 × %2 · source labels %3 · %4 unresolved rows%5")
+        statusBar()->showMessage(QString("%1 × %2 · %3 · %4 label issues%5%6%7")
             .arg(current()->size.width()).arg(current()->size.height()).arg(current()->labelState)
-            .arg(current()->issues.size()).arg(current()->empty ? " · marked empty" : ""));
+            .arg(current()->issues.size()).arg(current()->empty ? " · marked empty" : "")
+            .arg(current()->reviewed ? " · reviewed" : " · unreviewed")
+            .arg(current()->inferenceError.isEmpty() ? QString() : " · " + current()->inferenceError));
     }
 
     void applyClass()
@@ -1458,12 +1696,15 @@ private:
         return {row(), boxList.currentRow(), canvas.viewState(), focusReviewBox};
     }
 
-    void saveChange(const Image &before, const Image &after)
+    void saveChange(const Image &before, Image &after)
     {
-        if (before.removed != after.removed)
-            dataset->setImageRemoved(after.id, after.removed);
-        else
+        after.revision = before.revision;
+        if (before.removed != after.removed) {
+            dataset->setImageRemoved(after.id, after.removed, before.revision);
+            ++after.revision;
+        } else {
             dataset->save(after);
+        }
     }
 
     void change(const std::function<void(Image &)> &edit, bool focusReviewBox = false,
@@ -1472,6 +1713,8 @@ private:
         const auto previous = location(focusReviewBox);
         auto updated = *current();
         edit(updated);
+        if (updated.removed == current()->removed && updated.reviewed == current()->reviewed && !updated.empty)
+            updated.reviewed = false;
         saveChange(*current(), updated);
         const bool membershipChanged = current()->removed != updated.removed;
         undo.append({*current(), previous});
@@ -1494,12 +1737,15 @@ private:
     {
         if (from.isEmpty())
             return;
-        const auto entry = from.last();
+        auto entry = from.last();
         const auto previous = location();
         int changedRow = -1;
-        if (const auto *prior = std::get_if<Image>(&entry.state)) {
+        if (auto *prior = std::get_if<Image>(&entry.state)) {
             const int imageRow = sourceRowForId(prior->id);
             auto &image = images[imageRow];
+            prior->inference = image.inference;
+            prior->inferenceError = image.inferenceError;
+            prior->runKey = image.runKey;
             saveChange(image, *prior);
             to.append({image, previous});
             if (image.removed == prior->removed)
@@ -1525,7 +1771,7 @@ private:
     }
 
     bool busy = false;
-    QSettings settings{"YoloAnnotator", "YoloAnnotator"};
+    QSettings settings;
     QTimer saveTimer;
     QString positionKey;
     std::optional<QVariantMap> scrollToRestore;
@@ -1533,13 +1779,16 @@ private:
     QString checkpoint;
     QString python;
     QMap<int, int> modelMapping;
+    QString mappingDigest;
     std::unique_ptr<Dataset> dataset;
     QVector<Image> images;
     History undo;
     History redo;
     ImageQueueModel queueModel{images};
     QListView queue;
-    QCheckBox pendingOnly{"Pending only"};
+    QComboBox queueFilter;
+    QDoubleSpinBox confidenceLimit;
+    QString replacement;
     Canvas canvas;
     QListWidget boxList;
     QComboBox category;
@@ -1553,6 +1802,8 @@ private:
     QAction *rejectAll;
     QAction *rejectProject;
     QAction *removeImage;
+    QAction *markEmpty;
+    QAction *reviewed;
     QAction *deleteBox;
     QAction *chooseModelAction;
     QAction *drawTool;
@@ -1578,7 +1829,7 @@ void Window::buildWorkbench()
     mark->setFixedSize(29, 29);
     mark->setObjectName("mark");
     top->addWidget(mark);
-    auto *brand = new QLabel("YOLO Annotator");
+    auto *brand = new QLabel("BoundingFox");
     brand->setObjectName("brand");
     top->addWidget(brand);
     top->addSpacing(8);
@@ -1626,8 +1877,18 @@ void Window::buildWorkbench()
     queueCount->setToolTip("Images shown in the queue. When filtered, the second number is the project total.");
     queueHeader->addWidget(queueCount);
     left->addLayout(queueHeader);
-    pendingOnly.setToolTip("Show images with at least one pending model suggestion.");
-    left->addWidget(&pendingOnly);
+    queueFilter.addItems({"All images", "Pending only", "Unlabeled", "Low confidence", "Unreviewed",
+                          "Empty with detections", "Label issues", "Not processed", "Inference errors",
+                          "No matching detections", "One per scene", "Duplicate candidates"});
+    queueFilter.setAccessibleName("Image filter");
+    queueFilter.setToolTip("Unlabeled shows images with no annotations or pending suggestions, unless marked empty.");
+    left->addWidget(&queueFilter);
+    confidenceLimit.setRange(0,1);
+    confidenceLimit.setSingleStep(0.05);
+    confidenceLimit.setPrefix("Below ");
+    confidenceLimit.setValue(0.5);
+    confidenceLimit.hide();
+    left->addWidget(&confidenceLimit);
     queue.setModel(&queueModel);
     queue.setItemDelegate(new QueueDelegate(queue, images));
     queue.setUniformItemSizes(true);
@@ -1701,6 +1962,10 @@ void Window::buildWorkbench()
         decisions->addWidget(button);
     }
     right->addLayout(decisions);
+    auto *reviewTools = new QHBoxLayout;
+    reviewTools->addWidget(toolButton(markEmpty,"Empty  E"));
+    reviewTools->addWidget(toolButton(reviewed,"Reviewed  R"));
+    right->addLayout(reviewTools);
     auto *rejectAllButton = toolButton(rejectAll, "Reject pending on this image");
     rejectAllButton->setObjectName("rejectAllPending");
     rejectAllButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -1726,7 +1991,7 @@ void Window::buildWorkbench()
     statusBar()->addPermanentWidget(pendingLabel);
     setStyleSheet(R"(
         #workbench, QStatusBar { background: #f6f7f3; color: #26382c; }
-        #workbench QLabel, #workbench QCheckBox, QStatusBar QLabel { color: #26382c; }
+        #workbench QLabel, QStatusBar QLabel { color: #26382c; }
         #header, #inspector { background: #ffffff; }
         #header { border-bottom: 1px solid #d5dcd5; }
         #brand, #boxHeading { font-weight: bold; }
@@ -1748,31 +2013,14 @@ void Window::buildWorkbench()
         #approve { background: #c3ef8c; color: #22351c; }
         #reject, #rejectAllPending, #undo { background: #ffffff; color: #27382e; }
         #inspector QToolButton:disabled { background: #f0f2ed; color: #68746c; }
+        #inspector QToolButton:checked { background: #c3ef8c; color: #22351c; }
     )");
 }
 
-int main(int argc, char **argv)
+std::unique_ptr<QMainWindow> createEditor(const QString &path)
 {
-    QApplication app(argc, argv);
-    try {
-        const auto args = app.arguments();
-        if (args.size() == 4 && args[1] == "--import") {
-            Dataset::create(args[3], args[2]);
-            return 0;
-        }
-        if (args.size() == 4 && args[1] == "--export") {
-            if (!QFileInfo(args[2]).isFile())
-                throw std::runtime_error("Project database does not exist.");
-            qInfo("%s", qPrintable(Dataset(args[2]).exportTo(args[3])));
-            return 0;
-        }
-        Window window;
-        if (args.size() == 2)
-            window.openProject(args[1]);
-        window.show();
-        return app.exec();
-    } catch (const std::exception &error) {
-        qCritical("%s", error.what());
-        return 1;
-    }
+    auto window = std::make_unique<Window>();
+    if (!path.isEmpty())
+        window->openProject(path);
+    return window;
 }

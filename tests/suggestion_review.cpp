@@ -90,6 +90,7 @@ int main(int argc, char **argv)
             const auto afterRejection = fixture.filePath("rejected");
             project.exportTo(afterRejection);
             check(exportedBoxes(afterRejection) == 3, "rejected suggestion altered export");
+            beforeApproval.revision = reopened.revision;
             project.save(beforeApproval);
             const auto afterUndo = fixture.filePath("undone");
             project.exportTo(afterUndo);
@@ -99,9 +100,10 @@ int main(int argc, char **argv)
             check(project.addSuggestions(image.id, image.size, {{0, QRectF(1, 1, 2, 2), "pending", "late"}}).isEmpty(),
                   "late batch result added to a removed image");
             const auto removedExport = fixture.filePath("removed");
-            check(project.exportTo(removedExport).contains("Pending suggestions omitted = 0"), "removed pending count");
-            check(!QFile::exists(removedExport + "/images/train/frame.ppm") &&
-                  !QFile::exists(removedExport + "/labels/train/frame.txt"), "removed image or labels exported");
+            bool blocked = false;
+            try { project.exportTo(removedExport); }
+            catch (const std::runtime_error &) { blocked = true; }
+            check(blocked && !QFile::exists(removedExport), "empty dataset published");
             check(QFile::exists(image.source) && QFile::exists(source + "/labels/train/frame.txt"), "source files lost");
             project.setImageRemoved(image.id, false);
             auto restored = Dataset(path).images().first();

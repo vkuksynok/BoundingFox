@@ -2,6 +2,11 @@
 
 #include <QDir>
 #include <QDirIterator>
+#include <QCryptographicHash>
+#include <QBuffer>
+#include <QProcess>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
@@ -18,12 +23,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#ifdef Q_OS_LINUX
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 #include <stdexcept>
 #include <yaml-cpp/yaml.h>
 
@@ -101,12 +108,12 @@ bool within(const QString &root, const QString &path)
     return QDir::isRelativePath(relative) && relative != ".." && !relative.startsWith("../");
 }
 
-QStringList inputs(const QString &root, const YAML::Node &split)
+QStringList inputs(const QString &root, const YAML::Node &split, QStringList &skipped)
 {
     QStringList entries;
     if (split.IsSequence()) {
         for (const auto &entry : split)
-            entries.append(inputs(root, entry));
+            entries.append(inputs(root, entry, skipped));
         return entries;
     }
     const QString path = absolute(root, QString::fromStdString(split.as<std::string>()));
@@ -118,6 +125,8 @@ QStringList inputs(const QString &root, const YAML::Node &split)
             iterator.next();
             if (formats.contains(iterator.fileInfo().suffix().toLower().toLatin1()))
                 entries.append(iterator.filePath());
+            else if (iterator.fileInfo().suffix().toLower() != "txt")
+                skipped.append(iterator.filePath());
         }
     } else if (info.suffix().compare("txt", Qt::CaseInsensitive) == 0) {
         for (const auto &line : read(path).split('\n')) {
@@ -133,6 +142,7 @@ QStringList inputs(const QString &root, const YAML::Node &split)
 
 void publish(const QString &source, const QString &target)
 {
+#ifdef Q_OS_LINUX
     const auto oldPath = QFile::encodeName(source);
     const auto newPath = QFile::encodeName(target);
     if (::syscall(SYS_renameat2, AT_FDCWD, oldPath.constData(),
@@ -140,24 +150,75 @@ void publish(const QString &source, const QString &target)
         const int error = errno;
         fail(target + ": " + QString::fromLocal8Bit(std::strerror(error)));
     }
+#else
+    if (!QDir().rename(source, target))
+        fail("Cannot publish to a new path: " + target);
+#endif
 }
 
 bool validBox(const QRectF &rect, const QSize &size)
 {
-    return std::isfinite(rect.left()) && std::isfinite(rect.top()) &&
-           std::isfinite(rect.right()) && std::isfinite(rect.bottom()) &&
-           rect.width() > 0 && rect.height() > 0 && rect.left() >= 0 && rect.top() >= 0 &&
-           rect.right() <= size.width() && rect.bottom() <= size.height();
+    return std::isfinite(rect.left()) && std::isfinite(rect.top()) && std::isfinite(rect.right())
+        && std::isfinite(rect.bottom()) && rect.width() > 0 && rect.height() > 0 && rect.left() >= 0 && rect.top() >= 0
+        && rect.right() <= size.width() && rect.bottom() <= size.height();
 }
 
 void insertBox(const QSqlDatabase &db, int imageId, const Box &box)
 {
     query(db, "INSERT INTO boxes(image, category, x, y, w, h, origin, suggestion_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          {imageId, box.category, box.rect.x(), box.rect.y(), box.rect.width(), box.rect.height(), box.origin, box.suggestionKey.isEmpty() ? QVariant() : QVariant(box.suggestionKey)});
+          { imageId, box.category, box.rect.x(), box.rect.y(), box.rect.width(), box.rect.height(), box.origin,
+            box.suggestionKey.isEmpty() ? QVariant() : QVariant(box.suggestionKey) });
+}
+
+QByteArray fingerprint(const QString &path)
+{
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file))
+        fail("Cannot read " + path);
+    return hash.result().toHex();
+}
+
+QImage decode(const Image &image, QByteArray &bytes, bool *oriented = nullptr)
+{
+    QFile file(image.source);
+    if (!file.open(QIODevice::ReadOnly))
+        fail("Cannot read " + image.source);
+    bytes = file.readAll();
+    if (image.digest.isEmpty() || QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() != image.digest)
+        fail("Source image has changed. Restore the original file before continuing.\n" + image.source);
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    reader.setAutoTransform(image.upright);
+    if (oriented)
+        *oriented = reader.transformation() != QImageIOHandler::TransformationNone;
+    const auto pixels = reader.read();
+    if (pixels.isNull() || pixels.size() != image.size)
+        fail("Unreadable image or unexpected dimensions: " + image.source);
+    return pixels;
+}
+
+void touch(const QSqlDatabase &db, int id, int revision)
+{
+    const auto result = query(db, "UPDATE images SET revision=revision+1 WHERE id=? AND (revision=? OR ?=-1)",
+                              { id, revision, revision });
+    if (result.numRowsAffected() != 1)
+        fail("Another session changed this image. Your edit was not saved. Reopen the project to see the latest "
+             "version.");
 }
 }
 
-Dataset::Dataset(const QString &database) : Dataset(database, false) {}
+QImage checkedImage(const Image &image)
+{
+    QByteArray bytes;
+    return decode(image, bytes);
+}
+
+Dataset::Dataset(const QString &database)
+    : Dataset(database, false)
+{
+}
 
 bool overlapsAtLeast(const QRectF &first, const QRectF &second, double minimumIoU)
 {
@@ -199,6 +260,12 @@ Dataset::Dataset(const QString &database, bool initialize)
         version.next();
         const int schemaVersion = version.value(0).toInt();
         version.finish();
+        QString backup;
+        if (!initialize && schemaVersion >= 0 && schemaVersion < 4) {
+            backup = QFileInfo(database).absoluteFilePath() + ".pre-BoundingFox-" +
+                     QUuid::createUuid().toString(QUuid::Id128).left(12) + ".sqlite";
+            query(db, "VACUUM INTO ?", {backup});
+        }
         if (schemaVersion == 0) {
             Transaction migration(db);
             auto columns = query(db, "PRAGMA table_info(boxes)");
@@ -231,8 +298,52 @@ Dataset::Dataset(const QString &database, bool initialize)
             query(db, "DELETE FROM suggestions WHERE state = 'rejected'");
             query(db, "PRAGMA user_version = 3");
             migration.commit();
-        } else if (schemaVersion != 3) {
+        } else if (schemaVersion != 3 && schemaVersion != 4) {
             fail("Unsupported project database version.");
+        }
+        if (schemaVersion < 4) {
+            Transaction migration(db);
+            auto fields = query(db, "PRAGMA table_info(images)");
+            QSet<QString> columns;
+            while (fields.next())
+                columns.insert(fields.value(1).toString());
+            fields.finish();
+            for (const auto &field : QStringList {
+                     "revision INTEGER NOT NULL DEFAULT 0", "digest BLOB", "upright INTEGER NOT NULL DEFAULT 0",
+                     "reviewed INTEGER NOT NULL DEFAULT 0", "run_key TEXT", "inference TEXT", "inference_error TEXT",
+                     "scene INTEGER DEFAULT 0", "frame INTEGER DEFAULT -1" }) {
+                if (!columns.contains(field.section(' ', 0, 0)))
+                    query(db, "ALTER TABLE images ADD COLUMN " + field);
+            }
+            query(
+                db,
+                "CREATE TABLE IF NOT EXISTS scores(image INTEGER, key TEXT, confidence REAL, PRIMARY KEY(image,key))");
+            query(db, "CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY, value TEXT)");
+            query(db, "CREATE TABLE IF NOT EXISTS notices(message TEXT)");
+            if (!backup.isEmpty())
+                query(db, "INSERT INTO notices VALUES (?)", { "Backup before upgrade · " + backup });
+            auto old = query(db, "SELECT id,source FROM images WHERE digest IS NULL");
+            int baselines = 0, missing = 0;
+            while (old.next()) {
+                const auto path = old.value(1).toString();
+                if (QFileInfo(path).isReadable()) {
+                    query(db, "UPDATE images SET digest=? WHERE id=?", { fingerprint(path), old.value(0) });
+                    ++baselines;
+                } else
+                    ++missing;
+            }
+            old.finish();
+            if (missing)
+                query(db, "INSERT INTO notices VALUES (?)",
+                      { QString("Missing at upgrade · %1 files. Relink the original folder.").arg(missing) });
+            if (baselines)
+                query(
+                    db, "INSERT INTO notices VALUES (?)",
+                    { QString(
+                          "Legacy project. %1 files were fingerprinted at upgrade. Earlier changes cannot be detected.")
+                          .arg(baselines) });
+            query(db, "PRAGMA user_version=4");
+            migration.commit();
         }
     } catch (...) {
         const auto name = db.connectionName();
@@ -249,7 +360,7 @@ Dataset::~Dataset()
     QSqlDatabase::removeDatabase(name);
 }
 
-bool Dataset::create(const QString &database, const QString &filename, const Progress &progress)
+bool Dataset::create(const QString &database, const QString &filename, const Progress &progress, bool uprightLabels)
 {
     const QFileInfo destination(database);
     if (destination.exists() || destination.isSymLink())
@@ -261,16 +372,56 @@ bool Dataset::create(const QString &database, const QString &filename, const Pro
     staging.close();
     {
         Dataset project(temporaryPath, true);
-        if (!project.importYaml(filename, progress))
+        if (!project.importYaml(filename, progress, uprightLabels))
             return false;
     }
     if (progress && !progress(-1, "Publishing project"))
         return false;
+#ifdef Q_OS_WIN
+    // QTemporaryFile keeps its native handle open even after close() on Windows.
+    if (!staging.rename(database))
+        fail(staging.errorString());
+    staging.setAutoRemove(false);
+#else
     publish(temporaryPath, database);
+#endif
     return true;
 }
 
-bool Dataset::importYaml(const QString &filename, const Progress &progress)
+QString Dataset::publishVideo(QTemporaryDir &stage, const QString &directory,
+                              int frameCount, const Progress &progress)
+{
+    const QFileInfo target(directory);
+    const auto parent = target.dir().canonicalPath();
+    if (parent.isEmpty() || target.exists() || target.isSymLink())
+        fail("Choose a new video project directory: " + directory);
+    const auto root = absolute(parent, target.fileName());
+    const auto database = stage.filePath("project.sqlite");
+    if (!create(database, stage.filePath("data.yaml"), progress))
+        return {};
+    {
+        // The database and its images move together. Store only their final paths.
+        Dataset project(database);
+        Transaction transaction(project.db);
+        query(project.db, "UPDATE project SET root = ?", {root});
+        const auto updated = query(project.db, "UPDATE images SET source = ? || relative", {root + "/"});
+        if (updated.numRowsAffected() != frameCount)
+            fail("Some extracted frames could not be imported. Check JPEG support.");
+        const auto info = QJsonDocument::fromJson(read(stage.filePath("video.json")).toUtf8()).object();
+        for (const auto &key : QStringList{"video", "videoHash"})
+            query(project.db, "INSERT INTO metadata VALUES (?,?)", {key, info.value(key).toString()});
+        query(project.db, "UPDATE images SET scene=CAST(substr(relative,15,8) AS INTEGER), "
+                          "frame=CAST(substr(relative,25,10) AS INTEGER)");
+        transaction.commit();
+    }
+    if (progress && !progress(frameCount, "Publishing video project"))
+        return {};
+    publish(stage.path(), root);
+    stage.setAutoRemove(false);
+    return absolute(root, "project.sqlite");
+}
+
+bool Dataset::importYaml(const QString &filename, const Progress &progress, bool uprightLabels)
 {
     QString datasetFile = filename;
     auto yaml = YAML::Load(read(datasetFile).toStdString());
@@ -329,7 +480,11 @@ bool Dataset::importYaml(const QString &filename, const Progress &progress)
             continue;
         if (progress && !progress(seen.size(), "Scanning " + split + " split"))
             return false;
-        for (const auto &entry : inputs(root, config)) {
+        QStringList skipped;
+        const auto files = inputs(root, config, skipped);
+        for (const auto &path : skipped)
+            query(db, "INSERT INTO notices VALUES (?)", {"Unsupported file skipped · " + path});
+        for (const auto &entry : files) {
             if (progress && !progress(seen.size(), "Reading " + split + " metadata"))
                 return false;
             const auto source = QDir::cleanPath(QFileInfo(entry).absoluteFilePath());
@@ -351,10 +506,14 @@ bool Dataset::importYaml(const QString &filename, const Progress &progress)
                 components[imageFolder] = "labels";
             const auto label = absolute(root, stem(components.join('/')) + ".txt");
             QImageReader reader(source);
-            reader.setAutoTransform(false);
+            reader.setAutoTransform(uprightLabels);
             auto size = reader.size();
-            if (size.isEmpty())
+            const auto orientation = reader.transformation();
+            if (size.isEmpty() || (uprightLabels && orientation != QImageIOHandler::TransformationNone))
                 size = reader.read().size();
+            if (orientation != QImageIOHandler::TransformationNone)
+                query(db, "INSERT INTO notices VALUES (?)",
+                      {relative + (uprightLabels ? " · EXIF orientation applied" : " · using stored pixel coordinates")});
             if (size.isEmpty())
                 fail("Unreadable image: " + source + ": " + reader.errorString());
             QString state = "missing";
@@ -409,10 +568,11 @@ bool Dataset::importYaml(const QString &filename, const Progress &progress)
                     }
                 }
             }
-            const auto insert = query(db, "INSERT INTO images(source, relative, split, width, height, label_state, issues, empty) "
-                                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            const auto insert = query(db, "INSERT INTO images(source, relative, split, width, height, label_state, issues, empty,digest,upright) "
+                                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?,?,?)",
                                       {source, relative, split, size.width(), size.height(), state,
-                                       issues.isEmpty() ? QString("") : issues.join('\n'), state == "empty"});
+                                       issues.isEmpty() ? QString("") : issues.join('\n'), state == "empty",
+                                       fingerprint(source), uprightLabels});
             const int imageId = insert.lastInsertId().toInt();
             for (const auto &box : boxes)
                 insertBox(db, imageId, box);
@@ -458,7 +618,7 @@ QVector<int> Dataset::ensureClasses(const QStringList &names)
             if (next > std::numeric_limits<int>::max())
                 fail("No additional class IDs are available.");
             const auto id = static_cast<int>(next++);
-            query(db, "INSERT INTO classes(id, name) VALUES (?, ?)", {id, name});
+            query(db, "INSERT INTO classes(id, name) VALUES (?, ?)", { id, name });
             byName.insert(key, id);
         }
         ids.append(byName.value(key));
@@ -467,17 +627,35 @@ QVector<int> Dataset::ensureClasses(const QStringList &names)
     return ids;
 }
 
-QVector<Image> Dataset::images(bool includeSuggestions) const
+QVector<Image> Dataset::images(bool includeSuggestions, bool includeRemoved) const
 {
     QVector<Image> result;
-    auto rows = query(db, "SELECT id, source, relative, split, width, height, label_state, issues, empty "
-                          "FROM images WHERE removed = 0 ORDER BY id");
+    auto rows = query(db,
+                      "SELECT id, source, relative, split, width, height, label_state, issues, empty,removed,"
+                      "revision,digest,upright,reviewed,inference,inference_error,run_key,scene,frame "
+                      "FROM images WHERE removed = 0 OR ? ORDER BY id",
+                      { includeRemoved });
     while (rows.next()) {
         const auto issues = rows.value(7).toString();
-        result.append({rows.value(0).toInt(), rows.value(1).toString(), rows.value(2).toString(),
-                       rows.value(3).toString(), QSize(rows.value(4).toInt(), rows.value(5).toInt()),
-                       rows.value(6).toString(), issues.isEmpty() ? QStringList{} : issues.split('\n'),
-                       rows.value(8).toBool(), {}});
+        result.append({ rows.value(0).toInt(),
+                        rows.value(1).toString(),
+                        rows.value(2).toString(),
+                        rows.value(3).toString(),
+                        QSize(rows.value(4).toInt(), rows.value(5).toInt()),
+                        rows.value(6).toString(),
+                        issues.isEmpty() ? QStringList { } : issues.split('\n'),
+                        rows.value(8).toBool(),
+                        { },
+                        rows.value(9).toBool(),
+                        rows.value(10).toInt(),
+                        rows.value(11).toByteArray(),
+                        rows.value(12).toBool(),
+                        rows.value(13).toBool(),
+                        rows.value(14).toString(),
+                        rows.value(15).toString(),
+                        rows.value(16).toString(),
+                        rows.value(17).toInt(),
+                        rows.value(18).toInt() });
     }
     const auto append = [&](const QString &sql) {
         auto boxes = query(db, sql);
@@ -486,24 +664,31 @@ QVector<Image> Dataset::images(bool includeSuggestions) const
             while (index < result.size() && result[index].id < boxes.value(0).toInt())
                 ++index;
             if (index < result.size() && result[index].id == boxes.value(0).toInt())
-                result[index].boxes.append({boxes.value(1).toInt(),
-                    QRectF(boxes.value(2).toDouble(), boxes.value(3).toDouble(),
-                           boxes.value(4).toDouble(), boxes.value(5).toDouble()),
-                    boxes.value(6).toString(), boxes.value(7).toString()});
+                result[index].boxes.append({ boxes.value(1).toInt(),
+                                             QRectF(boxes.value(2).toDouble(), boxes.value(3).toDouble(),
+                                                    boxes.value(4).toDouble(), boxes.value(5).toDouble()),
+                                             boxes.value(6).toString(), boxes.value(7).toString(),
+                                             boxes.value(8).isNull() ? -1 : boxes.value(8).toDouble() });
         }
     };
-    append("SELECT image, category, x, y, w, h, origin, suggestion_key FROM boxes ORDER BY image, id");
+    append("SELECT image, category, x, y, w, h, origin, suggestion_key, "
+           "(SELECT confidence FROM scores WHERE image=boxes.image AND key=boxes.suggestion_key) FROM boxes ORDER BY image, id");
     if (includeSuggestions)
-        append("SELECT image, category, x, y, w, h, state, key FROM suggestions ORDER BY image, rowid");
+        append("SELECT image, category, x, y, w, h, state, key, "
+               "(SELECT confidence FROM scores WHERE image=suggestions.image AND key=suggestions.key) "
+               "FROM suggestions ORDER BY image, rowid");
     return result;
 }
 
-void Dataset::setImageRemoved(int id, bool removed)
+void Dataset::setImageRemoved(int id, bool removed, int revision)
 {
+    Transaction transaction(db);
+    touch(db, id, revision);
     const auto result = query(db, "UPDATE images SET removed = ? WHERE id = ? AND removed = ?",
                               {removed, id, !removed});
     if (result.numRowsAffected() != 1)
         fail("Image membership has changed. Reopen the project.");
+    transaction.commit();
 }
 
 bool Dataset::setSuggestionsRejected(const ReviewBatch &batch, bool rejected, const Progress &progress)
@@ -544,6 +729,7 @@ bool Dataset::setSuggestionsRejected(const ReviewBatch &batch, bool rejected, co
             if (!insert.exec())
                 fail(insert.lastError().text());
         }
+        touch(db, image.key(), -1);
         ++processed;
     }
     if (progress && !progress(processed, stage))
@@ -552,10 +738,11 @@ bool Dataset::setSuggestionsRejected(const ReviewBatch &batch, bool rejected, co
     return true;
 }
 
-void Dataset::save(const Image &image)
+void Dataset::save(Image &image)
 {
     Transaction transaction(db);
-    auto row = query(db, "SELECT width, height FROM images WHERE id = ? AND removed = 0", {image.id});
+    touch(db, image.id, image.revision);
+    auto row = query(db, "SELECT width, height FROM images WHERE id = ? AND removed = 0", { image.id });
     if (!row.next())
         fail("Image does not belong to this project.");
     const QSize size(row.value(0).toInt(), row.value(1).toInt());
@@ -574,104 +761,388 @@ void Dataset::save(const Image &image)
         }
         hasAnnotation = hasAnnotation || !box.suggestionOnly();
     }
-    query(db, "UPDATE images SET empty = ?, issues = ? WHERE id = ?",
-          {image.empty && !hasAnnotation, image.issues.isEmpty() ? QString("") : image.issues.join('\n'), image.id});
-    query(db, "DELETE FROM boxes WHERE image = ?", {image.id});
-    query(db, "DELETE FROM suggestions WHERE image = ?", {image.id});
+    query(db, "UPDATE images SET empty = ?, issues = ?, reviewed=? WHERE id = ?",
+          { image.empty && !hasAnnotation, image.issues.isEmpty() ? QString("") : image.issues.join('\n'),
+            image.reviewed, image.id });
+    // Keep unchanged rows intact. Geometry and class edits normally touch just one row.
+    QHash<QString, Box> pending;
+    auto pendingRows = query(db, "SELECT key,category,x,y,w,h FROM suggestions WHERE image=?", { image.id });
+    while (pendingRows.next())
+        pending.insert(pendingRows.value(0).toString(),
+                       { pendingRows.value(1).toInt(),
+                         QRectF(pendingRows.value(2).toDouble(), pendingRows.value(3).toDouble(),
+                                pendingRows.value(4).toDouble(), pendingRows.value(5).toDouble()),
+                         "pending" });
+    pendingRows.finish();
+    QSet<QString> rejected;
+    auto decisions = query(db, "SELECT key FROM rejected_suggestions WHERE image=?", { image.id });
+    while (decisions.next())
+        rejected.insert(decisions.value(0).toString());
+    decisions.finish();
+
+    QVector<const Box *> annotations;
     for (const auto &box : image.boxes) {
+        const auto &key = box.suggestionKey;
         if (box.origin == "rejected") {
-            query(db, "INSERT INTO rejected_suggestions(image, key) VALUES (?, ?) ON CONFLICT(image, key) DO NOTHING",
-                  {image.id, box.suggestionKey});
+            if (!rejected.contains(key))
+                query(db, "INSERT INTO rejected_suggestions VALUES (?,?)", { image.id, key });
             continue;
         }
-        // Undo can explicitly restore a rejected prediction. Keep decisions for keys absent from this image snapshot.
-        if (!box.suggestionKey.isEmpty())
-            query(db, "DELETE FROM rejected_suggestions WHERE image = ? AND key = ?", {image.id, box.suggestionKey});
-        if (box.origin == "pending") {
-            query(db, "INSERT INTO suggestions(image, key, category, x, y, w, h, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                  {image.id, box.suggestionKey, box.category, box.rect.x(), box.rect.y(),
-                   box.rect.width(), box.rect.height(), box.origin});
-        } else {
-            insertBox(db, image.id, box);
+        // Undo only reopens decisions explicitly represented in the snapshot.
+        if (!key.isEmpty() && rejected.contains(key))
+            query(db, "DELETE FROM rejected_suggestions WHERE image=? AND key=?", { image.id, key });
+        if (box.origin != "pending") {
+            annotations.append(&box);
+            continue;
         }
+        if (pending.contains(key)) {
+            const auto prior = pending.take(key);
+            if (prior.category == box.category && prior.rect == box.rect)
+                continue;
+        }
+        query(db,
+              "INSERT INTO suggestions(image,key,category,x,y,w,h,state) VALUES (?,?,?,?,?,?,?,'pending') "
+              "ON CONFLICT(image,key) DO UPDATE SET category=excluded.category,x=excluded.x,y=excluded.y,"
+              "w=excluded.w,h=excluded.h",
+              { image.id, key, box.category, box.rect.x(), box.rect.y(), box.rect.width(), box.rect.height() });
     }
+    for (auto it = pending.cbegin(); it != pending.cend(); ++it)
+        query(db, "DELETE FROM suggestions WHERE image=? AND key=?", { image.id, it.key() });
+
+    auto stored = query(db, "SELECT id,category,x,y,w,h,origin,suggestion_key FROM boxes WHERE image=? ORDER BY id",
+                        { image.id });
+    int index = 0;
+    int rebuildFrom = -1;
+    while (stored.next()) {
+        const auto id = stored.value(0).toInt();
+        // Rebuild only the tail when inserting/removing a linked approval. This also
+        // avoids transient collisions on the unique suggestion key during Undo.
+        if (index >= annotations.size() || annotations.at(index)->suggestionKey != stored.value(7).toString()) {
+            rebuildFrom = id;
+            break;
+        }
+        const auto &box = *annotations.at(index++);
+        const QRectF rect(stored.value(2).toDouble(), stored.value(3).toDouble(), stored.value(4).toDouble(),
+                          stored.value(5).toDouble());
+        if (stored.value(1).toInt() != box.category || rect != box.rect || stored.value(6).toString() != box.origin)
+            query(db, "UPDATE boxes SET category=?,x=?,y=?,w=?,h=?,origin=? WHERE id=?",
+                  { box.category, box.rect.x(), box.rect.y(), box.rect.width(), box.rect.height(), box.origin, id });
+    }
+    stored.finish();
+    if (rebuildFrom >= 0)
+        query(db, "DELETE FROM boxes WHERE image=? AND id>=?", { image.id, rebuildFrom });
+    while (index < annotations.size())
+        insertBox(db, image.id, *annotations.at(index++));
     transaction.commit();
+    ++image.revision;
 }
 
-QVector<Box> Dataset::addSuggestions(int image, const QSize &size, const QVector<Box> &boxes)
+QVector<Box> Dataset::addSuggestions(int image, const QSize &size, const QVector<Box> &boxes, const QString &runKey,
+                                     const QString &error, int revision)
 {
     QVector<Box> added;
-    if (boxes.isEmpty())
+    if (boxes.isEmpty() && runKey.isEmpty())
         return added;
     Transaction transaction(db);
     QMap<int, QVector<QRectF>> existingByClass;
-    auto existing = query(db, "SELECT category, x, y, w, h FROM boxes WHERE image = ? "
-                              "UNION ALL SELECT category, x, y, w, h FROM suggestions "
-                              "WHERE image = ? AND state = 'pending'", {image, image});
+    auto existing = query(db,
+                          "SELECT category, x, y, w, h FROM boxes WHERE image = ? "
+                          "UNION ALL SELECT category, x, y, w, h FROM suggestions "
+                          "WHERE image = ? AND state = 'pending'",
+                          { image, image });
     while (existing.next()) {
-        existingByClass[existing.value(0).toInt()].append(QRectF(existing.value(1).toDouble(), existing.value(2).toDouble(),
-                                                                  existing.value(3).toDouble(), existing.value(4).toDouble()));
+        existingByClass[existing.value(0).toInt()].append(
+            QRectF(existing.value(1).toDouble(), existing.value(2).toDouble(), existing.value(3).toDouble(),
+                   existing.value(4).toDouble()));
     }
     existing.finish();
     for (const auto &box : boxes) {
         if (box.origin != "pending" || box.suggestionKey.isEmpty() || !validBox(box.rect, size))
             fail("Invalid model suggestion.");
         auto &rectangles = existingByClass[box.category];
-        if (std::any_of(rectangles.cbegin(), rectangles.cend(), [&](const QRectF &existingRect) {
-                return overlapsAtLeast(box.rect, existingRect, 0.90);
-            }))
+        if (std::any_of(rectangles.cbegin(), rectangles.cend(),
+                        [&](const QRectF &existingRect) { return overlapsAtLeast(box.rect, existingRect, 0.90); }))
             continue;
-        const auto result = query(db,
-            "INSERT INTO suggestions(image, key, category, x, y, w, h, state) "
-            "SELECT ?, ?, ?, ?, ?, ?, ?, 'pending' "
-            "FROM images WHERE id = ? AND removed = 0 "
-            "AND NOT EXISTS (SELECT 1 FROM boxes WHERE image = ? AND suggestion_key = ?) "
-            "AND NOT EXISTS (SELECT 1 FROM rejected_suggestions WHERE image = images.id AND key = ?) "
-            "ON CONFLICT(image, key) DO NOTHING",
-            {image, box.suggestionKey, box.category, box.rect.x(), box.rect.y(),
-             box.rect.width(), box.rect.height(), image, image, box.suggestionKey, box.suggestionKey});
+        const auto result
+            = query(db,
+                    "INSERT INTO suggestions(image, key, category, x, y, w, h, state) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, 'pending' "
+                    "FROM images WHERE id = ? AND removed = 0 "
+                    "AND NOT EXISTS (SELECT 1 FROM boxes WHERE image = ? AND suggestion_key = ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM rejected_suggestions WHERE image = images.id AND key = ?) "
+                    "ON CONFLICT(image, key) DO NOTHING",
+                    { image, box.suggestionKey, box.category, box.rect.x(), box.rect.y(), box.rect.width(),
+                      box.rect.height(), image, image, box.suggestionKey, box.suggestionKey });
         if (result.numRowsAffected() == 1) {
+            if (box.confidence >= 0)
+                query(db, "INSERT OR REPLACE INTO scores VALUES (?,?,?)", { image, box.suggestionKey, box.confidence });
             added.append(box);
             rectangles.append(box.rect);
+        }
+    }
+    if (!added.isEmpty() || !runKey.isEmpty()) {
+        touch(db, image, revision);
+        if (!added.isEmpty())
+            query(db, "UPDATE images SET reviewed=0 WHERE id=?", { image });
+        if (!runKey.isEmpty()) {
+            const auto state = !error.isEmpty() ? "error" : boxes.isEmpty() ? "none" : "done";
+            query(db, "UPDATE images SET run_key=?,inference=?,inference_error=? WHERE id=?",
+                  { runKey, QString(state), error, image });
         }
     }
     transaction.commit();
     return added;
 }
 
-QString Dataset::exportTo(const QString &destination, const Progress &progress)
+QString Dataset::root() const
+{
+    auto row = query(db, "SELECT root FROM project");
+    if (!row.next())
+        fail("Import a dataset first.");
+    return row.value(0).toString();
+}
+
+QString Dataset::videoSource() const
+{
+    auto row = query(db, "SELECT value FROM metadata WHERE name='video'");
+    return row.next() ? row.value(0).toString() : QString();
+}
+
+QString Dataset::videoHash() const
+{
+    auto row = query(db, "SELECT value FROM metadata WHERE name='videoHash'");
+    return row.next() ? row.value(0).toString() : QString();
+}
+
+QStringList Dataset::notices() const
+{
+    QStringList result;
+    auto rows = query(db, "SELECT message FROM notices");
+    while (rows.next())
+        result.append(rows.value(0).toString());
+    return result;
+}
+
+bool Dataset::relocate(const QString &directory, const Progress &progress, bool trustLegacyFiles)
+{
+    const auto target = QFileInfo(directory).canonicalFilePath();
+    if (target.isEmpty() || !QFileInfo(target).isDir())
+        fail("Select the folder containing the source images.");
+    Transaction transaction(db);
+    const auto snapshot = images(false, true);
+    int processed = 0;
+    for (auto image : snapshot) {
+        if (progress && !progress(processed++, "Verifying files"))
+            return false;
+        image.source = absolute(target, image.relative);
+        if (!within(target, image.source))
+            fail("Invalid path: " + image.relative);
+        if (image.digest.isEmpty()) {
+            if (!trustLegacyFiles)
+                fail("No saved fingerprint for " + image.relative);
+            image.digest = fingerprint(image.source);
+        }
+        checkedImage(image);
+        query(db, "UPDATE images SET source=?, digest=?, revision=revision+1 WHERE id=?",
+              { image.source, image.digest, image.id });
+    }
+    query(db, "UPDATE project SET root=?", { target });
+    transaction.commit();
+    return true;
+}
+
+int Dataset::addFrame(const QString &file, int scene, int frame)
+{
+    if (videoSource().isEmpty() || scene <= 0 || frame < 0)
+        fail("Invalid video frame.");
+    Transaction transaction(db);
+    auto existing = query(db, "SELECT id,removed FROM images WHERE frame=?", { frame });
+    if (existing.next()) {
+        if (existing.value(1).toBool())
+            fail("The frame is excluded. Restore it from Removed images.");
+        return existing.value(0).toInt();
+    }
+    const auto relative
+        = QString("images/train/s%1_f%2.jpg").arg(scene, 8, 10, QChar('0')).arg(frame, 10, 10, QChar('0'));
+    const auto dest = absolute(root(), relative);
+    const auto size = QImageReader(file).read().size();
+    if (size.isEmpty() || !QFile::copy(file, dest))
+        fail("Cannot add frame: " + dest);
+    try {
+        const auto row = query(
+            db,
+            "INSERT INTO images(source,relative,split,width,height,label_state,issues,empty,digest,scene,frame) "
+            "VALUES (?,?,'train',?,?,'missing','',0,?,?,?)",
+            { dest, relative, size.width(), size.height(), fingerprint(dest), scene, frame });
+        const int id = row.lastInsertId().toInt();
+        transaction.commit();
+        return id;
+    } catch (...) {
+        QFile::remove(dest);
+        throw;
+    }
+}
+
+QString ExportPlan::summary() const
+{
+    QStringList lines;
+    for (const auto &error : errors)
+        lines.append("Cannot export · " + error);
+    lines += warnings;
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it)
+        lines.append(it.key() + " = " + QString::number(it.value()));
+    return lines.join('\n');
+}
+
+namespace {
+ExportPlan buildPlan(const QVector<Image> &images, const QMap<int, QString> &names, const ExportOptions &options)
+{
+    ExportPlan plan;
+    QSet<QString> labels;
+    for (auto it = names.cbegin(); it != names.cend(); ++it) {
+        const auto name = it.value().trimmed();
+        if (name.isEmpty() || labels.contains(name))
+            plan.errors.append(QString("Invalid or duplicate name for class %1").arg(it.key()));
+        labels.insert(name);
+        const int next = plan.categories.size();
+        if (it.key() != next) {
+            if (options.remapIds)
+                plan.warnings.append(QString("Export class %1 as %2 (%3)").arg(it.key()).arg(next).arg(name));
+            else if (!plan.errors.contains("Class IDs must be contiguous. Enable remapping."))
+                plan.errors.append("Class IDs must be contiguous. Enable remapping.");
+        }
+        plan.categories.insert(it.key(), next);
+    }
+
+    auto &counts = plan.counts;
+    counts["Pending suggestions omitted"] = 0;
+    QMap<int, QVector<int>> groups;
+    for (const auto &image : images) {
+        if (image.removed)
+            continue;
+        int annotations = 0, pending = 0;
+        for (const auto &box : image.boxes) {
+            if (!box.suggestionOnly())
+                ++annotations;
+            if (box.origin == "pending")
+                ++pending;
+        }
+        counts["Pending suggestions omitted"] += pending;
+        if (image.empty && pending)
+            ++counts["Empty images with suggestions"];
+        if (annotations && pending)
+            ++counts["Partially reviewed images"];
+        QString reason;
+        if (!image.issues.isEmpty())
+            reason = "label errors";
+        else if (!annotations && !image.empty)
+            reason = "no annotations or empty confirmation";
+        else if (options.reviewedOnly && (!image.reviewed || pending))
+            reason = "review required";
+        else if (options.skipConflicts && image.empty && pending)
+            reason = "empty label conflict";
+        if (!reason.isEmpty()) {
+            ++counts[image.split + " held back (" + reason + ")"];
+            continue;
+        }
+        plan.splits.insert(image.id, image.split);
+        if (image.scene > 0)
+            groups[image.scene].append(image.id);
+    }
+
+    if (options.validation || options.test) {
+        const int n = groups.size();
+        if (options.validation < 0 || options.test < 0 || options.validation + options.test >= 100)
+            plan.errors.append("Leave at least 1% for training.");
+        else if (n < 1 + (options.validation > 0) + (options.test > 0))
+            plan.errors.append("Not enough labeled scenes. Choose fewer splits or add more scenes.");
+        else {
+            // Reserve whole contiguous blocks of scenes. Never split one scene across sets.
+            const int val = options.validation
+                ? qBound(1, qRound(n * options.validation / 100.), n - 1 - int(options.test > 0))
+                : 0;
+            const int test = options.test ? qBound(1, qRound(n * options.test / 100.), n - val - 1) : 0;
+            int index = 0;
+            for (const auto &group : groups) {
+                const auto split = index < n - val - test ? "train" : index < n - test ? "val" : "test";
+                for (int id : group)
+                    plan.splits[id] = split;
+                ++index;
+            }
+        }
+    }
+
+    QHash<QByteArray, QString> seen;
+    for (const auto &image : images) {
+        if (!plan.splits.contains(image.id))
+            continue;
+        const auto split = plan.splits.value(image.id);
+        ++counts[split + " included"];
+        if (image.empty)
+            ++counts[split + " included empty"];
+        if (image.digest.isEmpty())
+            plan.errors.append("Missing source fingerprint for " + image.relative);
+        else if (seen.contains(image.digest) && seen.value(image.digest) != split)
+            ++counts["Duplicate files across splits"];
+        else
+            seen.insert(image.digest, split);
+        if (options.requireValidation && (image.size.width() < 10 || image.size.height() < 10))
+            plan.errors.append("Too small for training: " + image.relative);
+    }
+    if (!counts.value("train included"))
+        plan.errors.append("No eligible training images.");
+    if (!counts.value("val included")) {
+        if (options.requireValidation)
+            plan.errors.append("No validation images. Assign labeled scenes to validation.");
+        else
+            plan.warnings.append("No validation set. Supply one before training.");
+    }
+    if (counts.value("Duplicate files across splits")) {
+        if (options.requireValidation)
+            plan.errors.append("Identical files occur in different splits.");
+        else
+            plan.warnings.append("Check duplicate files across splits before training.");
+    }
+    return plan;
+}
+}
+
+ExportPlan Dataset::plan(const ExportOptions &options) const
+{
+    return buildPlan(images(), classes(), options);
+}
+
+QString Dataset::exportTo(const QString &destination, const Progress &progress, const ExportOptions &options)
 {
     Transaction transaction(db);
-    auto project = query(db, "SELECT root FROM project");
-    if (!project.next())
-        fail("Import a dataset first.");
+    const auto base = root();
     const auto targetInfo = QFileInfo(QDir::cleanPath(QFileInfo(destination).absoluteFilePath()));
     const auto parent = QFileInfo(targetInfo.absolutePath()).canonicalFilePath();
     if (parent.isEmpty())
         fail("Export parent directory does not exist.");
     const auto target = absolute(parent, targetInfo.fileName());
-    if (within(project.value(0).toString(), target))
+    if (within(base, target))
         fail("Export destination must be outside the source dataset.");
     if (QFileInfo::exists(target) || QFileInfo(target).isSymLink())
         fail("Export destination already exists.");
+    const auto snapshot = images();
+    const auto categories = classes();
+    auto report = buildPlan(snapshot, categories, options);
+    if (!report.errors.isEmpty())
+        fail(report.errors.join('\n'));
     QTemporaryDir stage(absolute(parent, ".yolo-export-XXXXXX"));
     if (!stage.isValid())
         fail(stage.errorString());
     QSet<QString> outputs;
-    QMap<QString, int> counts;
     int processed = 0;
-    auto pending = query(db, "SELECT COUNT(*) FROM suggestions JOIN images ON images.id = suggestions.image "
-                             "WHERE state = 'pending' AND images.removed = 0");
-    pending.next();
-    const int pendingCount = pending.value(0).toInt();
-    pending.finish();
-    const auto snapshot = images(false);
     for (const auto &image : snapshot) {
         if (progress && !progress(processed++, "Checking and staging images"))
-            return {};
-        if ((image.split != "train" && image.split != "val" && image.split != "test") ||
-            !QDir::isRelativePath(image.relative) || image.relative == ".." || image.relative.startsWith("../") ||
-            QDir::cleanPath(image.relative) != image.relative)
+            return { };
+        if (!report.splits.contains(image.id))
+            continue;
+        if ((image.split != "train" && image.split != "val" && image.split != "test")
+            || !QDir::isRelativePath(image.relative) || image.relative == ".." || image.relative.startsWith("../")
+            || QDir::cleanPath(image.relative) != image.relative)
             fail("Invalid project image path: " + image.relative);
         auto folders = image.relative.split('/');
         // Ultralytics replaces the last /images/ component when locating labels.
@@ -683,67 +1154,98 @@ QString Dataset::exportTo(const QString &destination, const Progress &progress)
             if (folders[index] == "images")
                 folders[index] = "%69mages";
         }
-        const QString tail = image.split + "/" + folders.join('/');
-        const QString imagePath = "images/" + tail;
-        const QString labelPath = "labels/" + stem(tail) + ".txt";
+        QByteArray bytes;
+        bool oriented = false;
+        const auto pixels = decode(image, bytes, &oriented);
+        const auto split = report.splits.value(image.id);
+        const auto tail = split + "/" + folders.join('/');
+        QString imagePath = "images/" + tail;
+        const auto labelPath = "labels/" + stem(tail) + ".txt";
+        // Freeze the exact orientation used by the editor. Do not copy EXIF into the PNG.
+        const QStringList native { "jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff" };
+        if (oriented || !native.contains(QFileInfo(tail).suffix().toLower())) {
+            imagePath = stem(imagePath) + ".png";
+            QBuffer output(&bytes);
+            if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate) || !pixels.save(&output, "PNG"))
+                fail("Cannot convert " + image.relative);
+            ++report.counts["Images normalized to PNG"];
+        }
         if (outputs.contains(imagePath) || outputs.contains(labelPath))
             fail("Conflicting export output: " + labelPath);
         outputs.insert(imagePath);
         outputs.insert(labelPath);
-        if (!image.issues.isEmpty()) {
-            ++counts[image.split + " held back (label errors)"];
-            continue;
-        }
-        if (image.boxes.isEmpty() && !image.empty) {
-            ++counts[image.split + " held back (no annotations or empty confirmation)"];
-            continue;
-        }
-        QImageReader reader(image.source);
-        reader.setAutoTransform(false);
-        if (reader.read().size() != image.size)
-            fail("Source image is unreadable or its dimensions changed: " + image.source);
-        const auto stagedImage = absolute(stage.path(), imagePath);
-        if (!QDir().mkpath(QFileInfo(stagedImage).absolutePath()) || !QFile::copy(image.source, stagedImage))
-            fail("Cannot copy image: " + image.source);
+        write(absolute(stage.path(), imagePath), bytes);
         QByteArray data;
+        QSet<QByteArray> unique;
         for (const auto &box : image.boxes) {
-            if (!validBox(box.rect, image.size))
-                fail("Invalid annotation coordinates: " + image.relative);
-            const auto number = [](double value) { return QByteArray::number(value, 'g', 17); };
-            data += QByteArray::number(box.category) + ' ' + number(box.rect.center().x() / image.size.width()) +
-                    ' ' + number(box.rect.center().y() / image.size.height()) +
-                    ' ' + number(box.rect.width() / image.size.width()) +
-                    ' ' + number(box.rect.height() / image.size.height()) + '\n';
+            if (box.suggestionOnly())
+                continue;
+            if (!validBox(box.rect, image.size) || !report.categories.contains(box.category))
+                fail("Invalid annotation: " + image.relative);
+            const auto num = [](double value) { return QByteArray::number(value, 'g', 17); };
+            const auto line = QByteArray::number(report.categories.value(box.category)) + ' '
+                + num(box.rect.center().x() / image.size.width()) + ' '
+                + num(box.rect.center().y() / image.size.height()) + ' ' + num(box.rect.width() / image.size.width())
+                + ' ' + num(box.rect.height() / image.size.height()) + '\n';
+            if (unique.contains(line)) {
+                ++report.counts["Duplicate annotations omitted"];
+                continue;
+            }
+            unique.insert(line);
+            data += line;
+            ++report.counts[split + " boxes"];
         }
         write(absolute(stage.path(), labelPath), data);
-        ++counts[image.split + " included"];
-        if (image.boxes.isEmpty())
-            ++counts[image.split + " included empty"];
     }
     YAML::Emitter yaml;
     yaml << YAML::BeginMap;
-    for (const auto &split : QStringList{"train", "val", "test"}) {
-        const auto directory = "images/" + split;
-        if (counts.value(split + " included") || split != "test") {
-            if (!QDir().mkpath(absolute(stage.path(), directory)))
-                fail("Cannot create split directory: " + directory);
-            yaml << YAML::Key << split.toStdString() << YAML::Value << directory.toStdString();
-        }
+    for (const auto &split : QStringList { "train", "val", "test" }) {
+        if (report.counts.value(split + " included"))
+            yaml << YAML::Key << split.toStdString() << YAML::Value << ("images/" + split).toStdString();
     }
     yaml << YAML::Key << "names" << YAML::Value << YAML::BeginMap;
-    const auto categories = classes();
-    for (auto it = categories.begin(); it != categories.end(); ++it)
-        yaml << YAML::Key << it.key() << YAML::Value << it.value().toStdString();
+    for (auto it = categories.cbegin(); it != categories.cend(); ++it)
+        yaml << YAML::Key << report.categories.value(it.key()) << YAML::Value << YAML::DoubleQuoted
+             << it.value().toStdString();
     yaml << YAML::EndMap << YAML::EndMap;
+    if (!yaml.good())
+        fail("Cannot write dataset metadata.");
     write(absolute(stage.path(), "data.yaml"), QByteArray(yaml.c_str()) + '\n');
     transaction.commit();
+    if (!options.verifyPython.isEmpty()) {
+        QTemporaryDir job;
+        if (!job.isValid() || !QFile::copy(":/verify_export.py", job.filePath("verify_export.py")))
+            fail("Cannot prepare the training loader check.");
+        QJsonObject expected;
+        for (auto it = categories.cbegin(); it != categories.cend(); ++it)
+            expected.insert(QString::number(report.categories.value(it.key())), it.value());
+        write(job.filePath("names.json"), QJsonDocument(expected).toJson());
+        QProcess worker;
+        worker.setProcessChannelMode(QProcess::MergedChannels);
+        worker.setStandardOutputFile(job.filePath("log"));
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("YOLO_OFFLINE", "true");
+        environment.insert("PYTHONIOENCODING", "utf-8");
+        worker.setProcessEnvironment(environment);
+        worker.start(options.verifyPython,
+                     { "-B", job.filePath("verify_export.py"), stage.path(), job.filePath("names.json") });
+        if (!worker.waitForStarted())
+            fail(worker.errorString());
+        while (worker.state() != QProcess::NotRunning) {
+            if (progress && !progress(processed, "Verifying with Ultralytics")) {
+                worker.kill();
+                worker.waitForFinished();
+                return { };
+            }
+            worker.waitForFinished(150);
+        }
+        if (worker.exitStatus() != QProcess::NormalExit || worker.exitCode() != 0)
+            fail("Training loader verification failed.\n" + read(job.filePath("log")).right(1800));
+        report.warnings.append("Verified with the Ultralytics training loader.");
+    }
     if (progress && !progress(processed, "Publishing export"))
-        return {};
+        return { };
     publish(stage.path(), target);
     stage.setAutoRemove(false);
-    QStringList summary;
-    for (auto it = counts.begin(); it != counts.end(); ++it)
-        summary.append(it.key() + " = " + QString::number(it.value()));
-    summary.append("Pending suggestions omitted = " + QString::number(pendingCount));
-    return summary.join('\n');
+    return report.summary();
 }

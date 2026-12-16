@@ -1,5 +1,7 @@
 <RCC>
   <qresource prefix="/">
     <file>predict.py</file>
+    <file>video_frames.py</file>
+    <file>verify_export.py</file>
   </qresource>
 </RCC>

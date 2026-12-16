@@ -5,19 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com https://persistent.oaistatic.com/plugins/visualize/; style-src 'unsafe-inline' blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com https://persistent.oaistatic.com/plugins/visualize/charts/; img-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; font-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; media-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; worker-src blob:; connect-src blob: data:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
-<title>YOLO Annotator — Three Workspace Designs</title>
+<title>BoundingFox — Three Workspace Designs</title>
 <style>:root{color-scheme:light dark;background:light-dark(rgb(255 255 255), rgb(24 24 24))}html,body{margin:0}body{box-sizing:border-box;padding:1rem;background:inherit}iframe{display:block;width:100%;height:calc(100vh - 2rem);margin:0 auto;border:0}</style>
 
 </head>
 <body>
-<iframe id="codex-visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" title="YOLO Annotator — Three Workspace Designs" data-srcdoc="&lt;!doctype html&gt;
+<iframe id="codex-visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" title="BoundingFox — Three Workspace Designs" data-srcdoc="&lt;!doctype html&gt;
 &lt;html lang=&quot;en&quot; data-visualize-standalone&gt;
 &lt;head&gt;
 &lt;meta charset=&quot;utf-8&quot;&gt;
 &lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
 &lt;meta name=&quot;referrer&quot; content=&quot;no-referrer&quot;&gt;
 &lt;meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src &#x27;none&#x27;; script-src &#x27;unsafe-inline&#x27; &#x27;unsafe-eval&#x27; &#x27;wasm-unsafe-eval&#x27; blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com https://persistent.oaistatic.com/plugins/visualize/; style-src &#x27;unsafe-inline&#x27; blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com https://persistent.oaistatic.com/plugins/visualize/charts/; img-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; font-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; media-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com; worker-src blob:; connect-src blob: data:; frame-src &#x27;none&#x27;; object-src &#x27;none&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;&quot;&gt;
-&lt;title&gt;YOLO Annotator — Three Workspace Designs&lt;/title&gt;
+&lt;title&gt;BoundingFox — Three Workspace Designs&lt;/title&gt;
 &lt;style&gt;:root {
   color-scheme: light dark;
   background-color: var(
@@ -1945,7 +1945,7 @@ const project=menu(&#x27;Project&#x27;,[&#x27;Open project…&#x27;,&#x27;Import
 const model=menu(&#x27;Model&#x27;,[&#x27;Choose .pt checkpoint…&#x27;,&#x27;Map or create classes…&#x27;,&#x27;Autolabel image&#x27;,&#x27;Autolabel all images…&#x27;]);
 const edit=menu(&#x27;Edit&#x27;,[&#x27;Select / move&#x27;,&#x27;Draw box&#x27;,&#x27;Delete selected box&#x27;,&#x27;Mark image empty&#x27;]);
 const frameName=i=&gt;&#x27;Frame &#x27;+frames[i].id;
-const title=(mode)=&gt;&#x27;&lt;header class=&quot;titlebar&quot;&gt;&lt;span class=&quot;mark&quot;&gt;&#x27;+icon(&#x27;scan&#x27;)+&#x27;&lt;/span&gt;&lt;strong&gt;YOLO Annotator&lt;/strong&gt;&lt;span class=&quot;divider&quot;&gt;&lt;/span&gt;&lt;span&gt;&#x27;+mode+&#x27;&lt;/span&gt;&lt;span class=&quot;grow&quot;&gt;&lt;/span&gt;&#x27;+project+edit+model+&#x27;&lt;/header&gt;&#x27;;
+const title=(mode)=&gt;&#x27;&lt;header class=&quot;titlebar&quot;&gt;&lt;span class=&quot;mark&quot;&gt;&#x27;+icon(&#x27;scan&#x27;)+&#x27;&lt;/span&gt;&lt;strong&gt;BoundingFox&lt;/strong&gt;&lt;span class=&quot;divider&quot;&gt;&lt;/span&gt;&lt;span&gt;&#x27;+mode+&#x27;&lt;/span&gt;&lt;span class=&quot;grow&quot;&gt;&lt;/span&gt;&#x27;+project+edit+model+&#x27;&lt;/header&gt;&#x27;;
 const toolrail=&#x27;&lt;div class=&quot;editrail&quot;&gt;&lt;span&gt;&#x27;+icon(&#x27;mouse-pointer-2&#x27;)+&#x27; Select&lt;/span&gt;&lt;span&gt;&#x27;+icon(&#x27;square-dashed&#x27;)+&#x27; Draw&lt;/span&gt;&lt;span&gt;&#x27;+icon(&#x27;hand&#x27;)+&#x27; Pan&lt;/span&gt;&lt;/div&gt;&#x27;;
 for(const app of root.querySelectorAll(&#x27;.app&#x27;)){
  const states=frames.map(f=&gt;f.boxes.map((b,i)=&gt;({cls:b.cls,state:i===2?&#x27;Approved&#x27;:&#x27;Pending&#x27;})));

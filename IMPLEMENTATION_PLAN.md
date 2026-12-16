@@ -1,6 +1,6 @@
-# Standalone YOLO annotation tool
+# BoundingFox
 
-Build an offline C++ desktop application using Qt 6 Widgets, CMake, and SQLite. The first release targets Linux and supports still images with axis-aligned YOLO object detection boxes.
+BoundingFox is an offline C++ editor for axis-aligned YOLO object detection boxes. It supports still images and local videos. See [the user guide](README.md) for the current Windows build, project migration and export checks.
 
 Valid imported labels and boxes drawn by hand are annotations immediately. **Every model suggestion requires explicit approval of that individual box before it can enter a training export.** Editing a suggestion, saving the project, and navigating between images leave it pending.
 
@@ -11,6 +11,22 @@ Valid imported labels and boxes drawn by hand are annotations immediately. **Eve
 - Record whether the source label file was missing, empty, populated, or invalid. Treat valid existing rows as annotations on first import. Reopening a project restores edits and suggestion decisions. Flag malformed rows, unknown class IDs, non-finite values, and invalid box bounds with the file, line, and reason. Require the reviewer to correct or explicitly discard them before exporting the affected image.
 - Use a stable image ID and retain its source path relative to the dataset root, dimensions, and split. Preserve subdirectories in the export to keep repeated basenames distinct. Report conflicting split membership and block publication while any output paths collide, including label paths for images with different extensions and the same stem. Report unreadable images with their paths.
 - Export a separate YOLO dataset with its own `data.yaml`, images, and labels. Stage and validate it before publishing the output directory.
+
+### Create a project from a video
+
+Use **Project → Import Video & Autolabel** and select a local video. Choose a detection checkpoint under **Model → Choose .pt Model** if needed. The selected Python environment needs Ultralytics, PyTorch, OpenCV, NumPy and Pillow. Choose a new project folder.
+
+| Sampling option | Frames saved |
+| --- | --- |
+| Scene and local changes + regular samples | The endpoints of each detected scene, local changes and a frame every 30 frames by default. The interval restarts at each cut. |
+| Scene and local changes only | Both endpoints of each detected scene and samples around local changes. A one-frame scene contributes one image. |
+| Every frame | Every decoded frame, including visually similar transitions and brief events within a shot. This takes the most space and inference time. |
+
+Scene detection compares every adjacent pair of downscaled color frames. The detector considers the largest channel change per pixel, averaged globally and in local tiles, and discounts coherent translation. Lower values catch smaller changes and can split camera motion into extra scenes. Similar shots and gradual transitions can be missed. Use **Every frame** if losing a single decoded frame is unacceptable.
+
+The new folder contains `project.sqlite`, `data.yaml` and full-resolution JPEGs under `images/train`. Filenames encode the scene number (starting at 1) and source frame index (starting at 0). All checkpoint classes are available for drawing. If the folder moves, use **Project → Relink image folder**. Reopen `project.sqlite` to resume work. Cancellation before publication discards the staged files. Stopping inference leaves all selected frames and completed suggestions in the project.
+
+Review **Unlabeled** for frames without boxes. Draw one or more boxes with **B**, or press **E** to confirm a genuinely empty frame. Check **Pending only** for proposed boxes and for additional objects the model missed. **Project → Export** writes a separate training dataset after review.
 
 ## 2. Build the manual editor
 

@@ -100,7 +100,7 @@ const project=menu('Project',['Open project…','Import YOLO dataset…','Export
 const model=menu('Model',['Choose .pt checkpoint…','Map or create classes…','Autolabel image','Autolabel all images…']);
 const edit=menu('Edit',['Select / move','Draw box','Delete selected box','Mark image empty']);
 const frameName=i=>'Frame '+frames[i].id;
-const title=(mode)=>'<header class="titlebar"><span class="mark">'+icon('scan')+'</span><strong>YOLO Annotator</strong><span class="divider"></span><span>'+mode+'</span><span class="grow"></span>'+project+edit+model+'</header>';
+const title=(mode)=>'<header class="titlebar"><span class="mark">'+icon('scan')+'</span><strong>BoundingFox</strong><span class="divider"></span><span>'+mode+'</span><span class="grow"></span>'+project+edit+model+'</header>';
 const toolrail='<div class="editrail"><span>'+icon('mouse-pointer-2')+' Select</span><span>'+icon('square-dashed')+' Draw</span><span>'+icon('hand')+' Pan</span></div>';
 for(const app of root.querySelectorAll('.app')){
  const states=frames.map(f=>f.boxes.map((b,i)=>({cls:b.cls,state:i===2?'Approved':'Pending'})));

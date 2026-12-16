@@ -1,5 +1,6 @@
 """Exercise the CLI entry points with a temporary dataset."""
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import tempfile
 
 app = Path(sys.argv[1]).resolve()
-environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+environment = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1")
 
 
 def run(*args, success=True):
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert not list(root.glob("*.import-*"))
 
     foreign = root / "foreign.db"
-    with sqlite3.connect(foreign) as database:
+    with closing(sqlite3.connect(foreign)) as database, database:
         database.execute("CREATE TABLE unrelated(id INTEGER)")
     before = foreign.read_bytes()
     assert "Invalid or incomplete annotation project" in run("--export", foreign, root / "unused", success=False)
@@ -47,7 +48,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     run("--import", training, project)
     legacy = root / "legacy.sqlite"
-    with sqlite3.connect(project) as current, sqlite3.connect(legacy) as db:
+    with closing(sqlite3.connect(project)) as current, closing(sqlite3.connect(legacy)) as db, db:
         current.backup(db)
         db.execute("DROP TABLE rejected_suggestions")
         db.execute("PRAGMA user_version = 2")
@@ -57,9 +58,13 @@ with tempfile.TemporaryDirectory() as directory:
                        "VALUES (?, ?, 0, 1, 1, 2, 2, ?)", (image_id, state, state))
     for iteration in range(2):
         run("--export", legacy, root / f"legacy-export-{iteration}")
-        with sqlite3.connect(legacy) as db:
+        with closing(sqlite3.connect(legacy)) as db:
             assert db.execute("SELECT key, state FROM suggestions").fetchall() == [("pending", "pending")]
             assert db.execute("SELECT * FROM rejected_suggestions").fetchall() == [(image_id, "rejected")]
+    backups = list(root.glob("legacy.sqlite.pre-BoundingFox-*.sqlite"))
+    assert len(backups) == 1
+    with closing(sqlite3.connect(backups[0])) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
 
     output = root / "export"
     summary = run("--export", project, str(output) + "/")
@@ -88,6 +93,7 @@ with tempfile.TemporaryDirectory() as directory:
         process.communicate(timeout=15)
     assert sorted(process.returncode for process in exports) == [0, 1]
     assert (concurrent / "labels/train/a/frame.txt").read_bytes() == (output / "labels/train/a/frame.txt").read_bytes()
+    assert (concurrent / "images/train/a/frame.png").read_bytes() == (output / "images/train/a/frame.png").read_bytes()
 
     (dataset / "images/train/a/frame.ppm").write_bytes(b"corrupt")
     run("--export", project, root / "corrupt-output", success=False)
