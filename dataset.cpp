@@ -828,7 +828,7 @@ bool Dataset::setSuggestionsRejected(const ReviewBatch &batch, bool rejected, co
                                    "VALUES (:image, :key, :category, :x, :y, :w, :h, 'pending')"))
         fail(insert.lastError().text());
     int processed = 0;
-    const QString stage = rejected ? "Rejecting pending labels" : "Restoring pending labels";
+    const QString stage = rejected ? TX_NOOP("Rejecting pending labels") : TX_NOOP("Restoring pending labels");
     for (auto image = batch.cbegin(); image != batch.cend(); ++image) {
         if (progress && !progress(processed, stage))
             return false;

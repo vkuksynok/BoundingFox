@@ -13,11 +13,13 @@
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QLineEdit>
+#include <QLabel>
 #include <QListWidget>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QStatusBar>
 #include <QTimer>
 #include <QGraphicsView>
 #include <QMouseEvent>
@@ -25,9 +27,11 @@
 #include <QTableWidget>
 #include <QToolButton>
 #include <QJsonDocument>
+#include <QSet>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QtTest/QTest>
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -222,6 +226,8 @@ void exerciseHiddenClasses(const QDir &dir, const QString &yaml)
     auto image = project.images().first();
     image.boxes.append({ 1, QRectF(8, 8, 20, 20), "manual" });
     project.save(image);
+    const auto second = project.images().at(1);
+    project.addSuggestions(second.id, second.size, { { 1, QRectF(5, 5, 30, 30), "pending", "hidden-key", 0.7 } });
     auto win = createEditor(path);
     win->show();
     win->activateWindow();
@@ -254,6 +260,83 @@ void exerciseHiddenClasses(const QDir &dir, const QString &yaml)
     check(Dataset(path).images().first().boxes.size() == 2, "box with a hidden class not saved");
     check(labels->item(1)->checkState() == Qt::Checked && !indicator->isVisible(),
           "drawing with a hidden class did not show it again");
+
+    // Rejecting all pending suggestions asks first when some of them are hidden.
+    QTest::keyClick(win.get(), Qt::Key_B);
+    labels->item(1)->setCheckState(Qt::Unchecked);
+    QTest::keyClick(win.get(), Qt::Key_D);
+    QAction *rejectAll = nullptr;
+    for (auto *action : win->actions())
+        if (action->text() == "Reject all pending")
+            rejectAll = action;
+    check(rejectAll && rejectAll->isEnabled(), "reject all pending unavailable on the second image");
+    // Rejected suggestions are no longer loaded as boxes.
+    const auto pendingCount = [&] {
+        const auto boxes = Dataset(path).images().at(1).boxes;
+        return std::count_if(boxes.cbegin(), boxes.cend(), [](const Box &box) { return box.origin == "pending"; });
+    };
+    const auto answer = [&](bool reject) {
+        asked = false;
+        QTimer::singleShot(0, [&, reject] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                asked = true;
+                for (auto *button : box->buttons())
+                    if ((box->buttonRole(button) == QMessageBox::DestructiveRole) == reject
+                        && (reject || box->standardButton(button) == QMessageBox::Cancel))
+                        button->click();
+            }
+        });
+        rejectAll->trigger();
+    };
+    answer(false);
+    check(asked && pendingCount() == 1, "rejecting hidden suggestions did not ask first");
+    answer(true);
+    check(asked && pendingCount() == 0, "confirmed rejection of hidden suggestions failed");
+
+    // A long project path must leave room for the image details in the status bar.
+    win->resize(900, 600);
+    QTest::qWait(30);
+    auto *pathLabel = win->findChild<QLabel *>("projectPath");
+    check(pathLabel && pathLabel->width() <= win->statusBar()->width() * 3 / 10 + 1,
+          "project path takes too much of the status bar");
+}
+
+void exerciseDrawClassAfterRefresh(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("drawclass.sqlite");
+    check(Dataset::create(path, yaml), "draw class fixture");
+    auto win = createEditor(path);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(50);
+    auto *category = win->findChild<QComboBox *>("selectedClass");
+    auto *canvas = win->findChild<QGraphicsView *>();
+    auto *labels = win->findChild<QListWidget *>("classVisibility");
+    const auto drawBox = [&](QPointF from, QPointF to) {
+        const auto start = canvas->mapFromScene(from);
+        const auto end = canvas->mapFromScene(to);
+        QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(canvas->viewport(), end);
+        QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    };
+    QTest::keyClick(win.get(), Qt::Key_B);
+    QTest::keyClick(win.get(), Qt::Key_1);
+    drawBox({ 10, 10 }, { 30, 30 });
+    // The new box stays selected. Choose another class for the next one.
+    QTest::keyClick(win.get(), Qt::Key_2);
+    check(category->currentData().toInt() == 1, "quick key did not choose the drawing class");
+    labels->item(0)->setCheckState(Qt::Unchecked);
+    labels->item(0)->setCheckState(Qt::Checked);
+    check(category->currentData().toInt() == 1, "changing class visibility replaced the drawing class");
+    Language::apply("uk");
+    QApplication::processEvents();
+    Language::apply("en");
+    QApplication::processEvents();
+    check(category->currentData().toInt() == 1, "changing the language replaced the drawing class");
+    drawBox({ 60, 40 }, { 90, 70 });
+    const auto boxes = Dataset(path).images().first().boxes;
+    check(boxes.size() == 2 && boxes[0].category == 0 && boxes[1].category == 1,
+          "the second box did not get the chosen class");
 }
 
 void exerciseClasses(const QDir &dir, const QString &yaml)
@@ -610,10 +693,15 @@ int main(int argc, char **argv)
         frame.fill(Qt::gray);
         for (int i = 0; i < 9; i++)
             check(frame.save(dir.filePath(QString("images/train/%1.png").arg(i))), "fixture image");
+        QSet<QRgb> defaults;
+        for (int id = 0; id < 400; ++id)
+            defaults.insert(defaultClassColor(id).rgb());
+        check(defaults.size() == 400, "default class colors repeat");
         exerciseDrawingGuides(dir, yaml.fileName());
         exerciseQuickClasses(dir, yaml.fileName());
         exerciseClasses(dir, yaml.fileName());
         exerciseHiddenClasses(dir, yaml.fileName());
+        exerciseDrawClassAfterRefresh(dir, yaml.fileName());
         const auto db = dir.filePath("review.sqlite");
         check(Dataset::create(db, yaml.fileName()), "import failed");
         Dataset project(db);

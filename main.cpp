@@ -602,8 +602,10 @@ public:
 
     QSize sizeHint() const override
     {
+        // Leave most of the status bar to the image details on its left.
+        const int limit = parentWidget() ? qMax(160, parentWidget()->width() * 3 / 10) : 520;
         const auto text = path.isEmpty() ? empty : QDir::toNativeSeparators(path);
-        return { qMin(fontMetrics().horizontalAdvance(text) + 8, 520), QLabel::sizeHint().height() };
+        return { qMin(fontMetrics().horizontalAdvance(text) + 8, limit), QLabel::sizeHint().height() };
     }
 
 protected:
@@ -611,7 +613,19 @@ protected:
     {
         if (event->type() == QEvent::Enter || event->type() == QEvent::Leave)
             update();
+        if (event->type() == QEvent::ParentAboutToChange && parentWidget())
+            parentWidget()->removeEventFilter(this);
+        if (event->type() == QEvent::ParentChange && parentWidget())
+            parentWidget()->installEventFilter(this);
         return QLabel::event(event);
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        // The width limit follows the status bar.
+        if (watched == parentWidget() && event->type() == QEvent::Resize)
+            updateGeometry();
+        return QLabel::eventFilter(watched, event);
     }
 
     void paintEvent(QPaintEvent *) override
@@ -1272,7 +1286,7 @@ private:
             auto *item = labelList.item(i);
             item->setCheckState(hidden.contains(item->data(Qt::UserRole).toInt()) ? Qt::Unchecked : Qt::Checked);
         }
-        refresh(boxList.currentRow());
+        refreshKeepingClass();
     }
 
     void editClasses(bool quickAdd)
@@ -1558,6 +1572,22 @@ private:
         const bool allPending = decision == ReviewAction::RejectAllPending;
         if (!allPending && (selected < 0 || current()->boxes[selected].origin != "pending"))
             return;
+        if (allPending
+            && std::any_of(current()->boxes.cbegin(), current()->boxes.cend(), [this](const ::Box &box) {
+                   return box.origin == "pending" && hiddenClasses.contains(box.category);
+               })) {
+            // As with marking an image reviewed, do not discard suggestions the reviewer cannot see.
+            QMessageBox confirm(QMessageBox::Question, tx("Hidden classes"),
+                                tx("Some pending suggestions on this image belong to hidden classes and are not "
+                                   "shown. Reject them as well?"),
+                                QMessageBox::Cancel, this);
+            auto *rejectButton = confirm.addButton(tx("Reject all"), QMessageBox::DestructiveRole);
+            confirm.setDefaultButton(QMessageBox::Cancel);
+            confirm.setEscapeButton(QMessageBox::Cancel);
+            confirm.exec();
+            if (confirm.clickedButton() != rejectButton)
+                return;
+        }
         const auto zoom = canvas.manualZoom();
         change(
             [&](Image &image) {
@@ -2088,7 +2118,7 @@ private:
             updateVideoFilter(queueModel.selectedVideo);
         }
         queue.viewport()->update();
-        refresh(boxList.currentRow());
+        refreshKeepingClass();
     }
 
     void applyTheme(const QString &choice, bool repaint = true)
@@ -2098,14 +2128,18 @@ private:
             return;
         applyingTheme = true;
         Theme::apply(choice);
-        setStyleSheet(Theme::workbenchStyleSheet());
+        // Style the workbench and status bar only. A sheet on the window itself would also apply to
+        // every dialog and slow down large ones such as Manage Classes.
+        const auto sheet = Theme::workbenchStyleSheet();
+        centralWidget()->setStyleSheet(sheet);
+        statusBar()->setStyleSheet(sheet);
         for (auto *option : themeActions->actions())
             option->setChecked(option->data().toString() == Theme::preference());
         applyingTheme = false;
         if (!repaint)
             return;
         queue.viewport()->update();
-        refresh(boxList.currentRow());
+        refreshKeepingClass();
     }
 
     void buildViewMenu(QMenu *view)
@@ -2325,6 +2359,16 @@ private:
             .arg(current()->issues.size()).arg(current()->empty ? " · " + tx("marked empty") : QString())
             .arg(" · " + (current()->reviewed ? tx("reviewed") : tx("unreviewed")))
             .arg(current()->inferenceError.isEmpty() ? QString() : " · " + current()->inferenceError));
+    }
+
+    // Redraw after a change of visibility, theme or language. refresh() shows the class of the selected
+    // box, which in drawing mode would silently replace the class chosen for the next box.
+    void refreshKeepingClass()
+    {
+        const auto chosen = category.currentData();
+        refresh(boxList.currentRow());
+        if (canvas.drawing && chosen.isValid())
+            category.setCurrentIndex(category.findData(chosen));
     }
 
     static QString labelStateText(const QString &state)

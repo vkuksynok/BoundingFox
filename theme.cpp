@@ -9,6 +9,7 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <array>
+#include <cmath>
 
 namespace {
 const ThemeColors light {
@@ -193,7 +194,14 @@ QColor defaultClassColor(int id)
                                                         "#ff6037", "#3d6af5", "#ff007c", "#34d1b7", "#b5651d",
                                                         "#8c78f0", "#ddff33", "#5986b3", "#e3a7f7", "#24b353",
                                                         "#f59331", "#2a7dd1", "#aaf0d1", "#cc3366", "#00a0b0" };
-    return QColor(palette[size_t(qAbs(id)) % palette.size()]);
+    if (id >= 0 && id < int(palette.size()))
+        return QColor(palette[size_t(id)]);
+    // Beyond the palette, step the hue by the golden angle so that colors do not repeat, and
+    // alternate saturation and brightness to separate IDs with similar hues.
+    const double hue = std::fmod(0.11 + qAbs(id) * 0.6180339887498949, 1.0);
+    const double saturation = id % 2 ? 0.55 : 0.85;
+    const double value = (id / 2) % 2 ? 0.80 : 0.97;
+    return QColor::fromHsvF(float(hue), float(saturation), float(value));
 }
 
 QColor textOn(const QColor &background)
