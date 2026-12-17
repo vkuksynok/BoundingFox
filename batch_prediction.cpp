@@ -1,4 +1,5 @@
 #include "batch_prediction.h"
+#include "i18n.h"
 
 #include <QDir>
 #include <QCryptographicHash>
@@ -120,7 +121,7 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
 
     std::unique_ptr<Dataset> project;
     QMap<int, int> mapping;
-    QString status = video ? "Checking video" : "Loading model";
+    QString status = video ? TX_NOOP("Checking video") : TX_NOOP("Loading model");
     auto count = [&] { return project ? processed : decoded; };
     const auto consume = [&](const QJsonObject &record) {
         if (!project) {
@@ -129,7 +130,7 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
             if (video && record.contains("extracting")) {
                 const auto counts = record.value("extracting").toObject();
                 decoded = counts.value("decoded").toInt();
-                status = QString("Scanning video · %1 scenes · %2 frames saved")
+                status = tx("Scanning video · %1 scenes · %2 frames saved")
                              .arg(counts.value("scenes").toInt())
                              .arg(counts.value("saved").toInt());
                 return true;
@@ -197,7 +198,7 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
                                snapshot.end());
                 reused = total - snapshot.size();
             }
-            status = QString("Autolabeling %1 images").arg(snapshot.size());
+            status = tx("Autolabeling %1 images").arg(snapshot.size());
             writeManifest(manifest, snapshot);
             if (process.write("start\n") < 0)
                 throw std::runtime_error("Cannot start batch inference.");

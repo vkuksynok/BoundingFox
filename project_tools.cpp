@@ -1,4 +1,5 @@
 #include "project_tools.h"
+#include "i18n.h"
 
 #include <QCheckBox>
 #include <QDialog>
@@ -23,28 +24,28 @@
 std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project, const QString &python)
 {
     QDialog dialog(owner);
-    dialog.setWindowTitle("Export YOLO dataset");
+    dialog.setWindowTitle(tx("Export YOLO dataset"));
     auto *form = new QFormLayout(&dialog);
     auto *dest = new QLineEdit;
-    dest->setPlaceholderText("Path to a new folder");
+    dest->setPlaceholderText(tx("Path to a new folder"));
     auto *path = new QHBoxLayout;
     path->addWidget(dest);
-    auto *browse = new QPushButton("Browse…");
+    auto *browse = new QPushButton(tx("Browse…"));
     path->addWidget(browse);
     QObject::connect(browse, &QPushButton::clicked, &dialog, [&] {
-        const auto dir = QFileDialog::getExistingDirectory(&dialog, "Parent folder");
+        const auto dir = QFileDialog::getExistingDirectory(&dialog, tx("Parent folder"));
         if (!dir.isEmpty())
             dest->setText(QDir(dir).filePath("BoundingFox-export"));
     });
-    form->addRow("Destination", path);
-    auto *review = new QCheckBox("Only frames marked reviewed or empty");
-    auto *conflicts = new QCheckBox("Hold back empty labels with pending detections");
-    auto *training = new QCheckBox("Require train and validation sets with no identical files across splits");
-    auto *verify = new QCheckBox("Verify with the Ultralytics training loader before publishing");
+    form->addRow(tx("Destination"), path);
+    auto *review = new QCheckBox(tx("Only frames marked reviewed or empty"));
+    auto *conflicts = new QCheckBox(tx("Hold back empty labels with pending detections"));
+    auto *training = new QCheckBox(tx("Require train and validation sets with no identical files across splits"));
+    auto *verify = new QCheckBox(tx("Verify with the Ultralytics training loader before publishing"));
     auto *interpreter = new QLineEdit(python);
-    interpreter->setPlaceholderText("Python executable with Ultralytics");
+    interpreter->setPlaceholderText(tx("Python executable with Ultralytics"));
     interpreter->setVisible(false);
-    auto *remap = new QCheckBox("Renumber class IDs in this export only");
+    auto *remap = new QCheckBox(tx("Renumber class IDs in this export only"));
     conflicts->setChecked(true);
     form->addRow(review);
     form->addRow(conflicts);
@@ -56,7 +57,7 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
     auto *test = new QSpinBox(&dialog);
     const auto sources = project.videos();
     const bool video = !sources.isEmpty();
-    auto *byVideo = new QCheckBox("Keep each video in a single split", &dialog);
+    auto *byVideo = new QCheckBox(tx("Keep each video in a single split"), &dialog);
     auto *splitHint = new QLabel(&dialog);
     byVideo->setVisible(sources.size() > 1);
     splitHint->setVisible(video);
@@ -65,10 +66,10 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
         for (auto *spin : { val, test }) {
             spin->setRange(0, 99);
             spin->setSuffix("%");
-            split->addWidget(new QLabel(spin == val ? "Validation" : "Test"));
+            split->addWidget(new QLabel(spin == val ? tx("Validation") : tx("Test")));
             split->addWidget(spin);
         }
-        form->addRow("Video frames", split);
+        form->addRow(tx("Video frames"), split);
         if (sources.size() > 1)
             form->addRow(byVideo);
         ExportOptions suggested;
@@ -84,7 +85,7 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
     summary->setReadOnly(true);
     form->addRow(summary);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText("Export");
+    buttons->button(QDialogButtonBox::Ok)->setText(tx("Export"));
     form->addRow(buttons);
     ExportRequest result;
     bool valid = false;
@@ -103,8 +104,8 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
                            val->value(),           test->value() };
         result.options.splitByVideo = byVideo->isChecked();
         splitHint->setText(byVideo->isChecked()
-                               ? "Shares use whole labeled videos in import order."
-                               : "Shares use labeled scenes in timeline order. The rest go to training.");
+                               ? tx("Shares use whole labeled videos in import order.")
+                               : tx("Shares use labeled scenes in timeline order. The rest go to training."));
         try {
             const auto plan = project.plan(result.options);
             summary->setPlainText(plan.summary());
@@ -133,7 +134,7 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
 void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image> &images)
 {
     QDialog dialog(owner);
-    dialog.setWindowTitle("Dataset overview");
+    dialog.setWindowTitle(tx("Dataset overview"));
     auto *layout = new QVBoxLayout(&dialog);
     const auto names = project.classes();
     QMap<int, int> annotations, pending, manual;
@@ -162,7 +163,7 @@ void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image>
         }
     }
     layout->addWidget(
-        new QLabel(QString("%1 images   ·   %2 scenes   ·   %3 reviewed   ·   %4 with label issues   ·   %8 videos\n"
+        new QLabel(tx("%1 images   ·   %2 scenes   ·   %3 reviewed   ·   %4 with label issues   ·   %8 videos\n"
                            "%5 not run   ·   %6 without matching detections   ·   %7 inference errors")
                        .arg(active)
                        .arg(scenes.size())
@@ -174,7 +175,7 @@ void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image>
                        .arg(project.videos().size())));
     auto *table = new QTableWidget(names.size(), 5);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setHorizontalHeaderLabels({ "Class", "Images", "Annotations", "Manual", "Pending" });
+    table->setHorizontalHeaderLabels({ tx("Class"), tx("Images"), tx("Annotations"), tx("Manual"), tx("Pending") });
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     int row = 0;
     for (auto it = names.cbegin(); it != names.cend(); ++it, ++row) {
@@ -220,14 +221,14 @@ DuplicateReport findDuplicates(const QVector<Image> &images, const Dataset::Prog
         else
             ++report.similar;
         if (report.examples.size() < 12)
-            report.examples.append((identical ? "Identical · " : "Similar · ") + images[other].relative + "  /  "
+            report.examples.append((identical ? tx("Identical · ") : tx("Similar · ")) + images[other].relative + "  /  "
                                    + images[row].relative);
     };
     for (int i = 0; i < images.size(); ++i) {
         const auto &image = images[i];
         if (image.removed)
             continue;
-        if (!progress(i, "Comparing images"))
+        if (!progress(i, TX_NOOP("Comparing images")))
             return { };
         const auto pixels = checkedImage(image);
         if (exact.contains(image.digest)) {
@@ -278,7 +279,7 @@ QJsonObject runFrameTool(const QString &python, const QString &directory, const 
     if (!worker.waitForStarted())
         throw std::runtime_error(worker.errorString().toStdString());
     while (worker.state() != QProcess::NotRunning) {
-        if (!progress(0, "Reading video")) {
+        if (!progress(0, TX_NOOP("Reading video"))) {
             worker.kill();
             worker.waitForFinished();
             return { };
@@ -296,11 +297,11 @@ int showFrameGrid(QWidget *owner, const QString &directory, const QJsonObject &i
 {
     const bool browse = info.contains("center");
     QDialog dialog(owner);
-    dialog.setWindowTitle(browse ? "Nearby video frames" : "Video preview");
+    dialog.setWindowTitle(browse ? tx("Nearby video frames") : tx("Video preview"));
     auto *layout = new QVBoxLayout(&dialog);
     auto *title
-        = new QLabel(browse ? QString("Select a frame to add. Existing frames are disabled.")
-                            : QString("First samples · %1 scenes · %2 of %3 frames · estimated JPEG size %4 MiB")
+        = new QLabel(browse ? tx("Select a frame to add. Existing frames are disabled.")
+                            : tx("First samples · %1 scenes · %2 of %3 frames · estimated JPEG size %4 MiB")
                                   .arg(info.value("scenes").toInt())
                                   .arg(info.value("saved").toInt())
                                   .arg(info.value("decoded").toInt())
@@ -318,7 +319,7 @@ int showFrameGrid(QWidget *owner, const QString &directory, const QJsonObject &i
         QPixmap thumbnail(frames.filePath(name));
         auto *item = new QListWidgetItem(
             QIcon(thumbnail.scaled(grid->iconSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation)),
-            QString("Frame %1").arg(index), grid);
+            tx("Frame %1").arg(index), grid);
         item->setData(Qt::UserRole, index);
         if (existing.contains(index))
             item->setFlags(Qt::NoItemFlags);
@@ -328,7 +329,7 @@ int showFrameGrid(QWidget *owner, const QString &directory, const QJsonObject &i
     if (browse) {
         buttons->setStandardButtons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto *add = buttons->button(QDialogButtonBox::Ok);
-        add->setText("Add frame");
+        add->setText(tx("Add frame"));
         add->setEnabled(false);
         QObject::connect(grid, &QListWidget::itemSelectionChanged, &dialog,
                          [=] { add->setEnabled(!grid->selectedItems().isEmpty()); });

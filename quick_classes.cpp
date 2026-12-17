@@ -1,9 +1,11 @@
 #include "quick_classes.h"
+#include "i18n.h"
 
 #include <QAction>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QLabel>
@@ -25,7 +27,8 @@ protected:
         // Keep long names from widening the inspector. Preserve the full text for accessibility.
         QStyleOptionToolButton option;
         initStyleOption(&option);
-        option.text = fontMetrics().elidedText(text(), Qt::ElideRight, qMax(0, width() - 16));
+        const int iconSpace = icon().isNull() ? 0 : iconSize().width() + 4;
+        option.text = fontMetrics().elidedText(text(), Qt::ElideRight, qMax(0, width() - 16 - iconSpace));
         option.text.replace('&', "&&");
         QStylePainter painter(this);
         painter.drawComplexControl(QStyle::CC_ToolButton, option);
@@ -43,14 +46,14 @@ QuickClasses::QuickClasses(QComboBox &classes, QSettings &settings, QAction *cus
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(4);
     auto *header = new QHBoxLayout;
-    header->addWidget(new QLabel("Quick classes"));
+    title = new QLabel;
+    header->addWidget(title);
     header->addStretch();
-    auto *edit = new QToolButton;
+    edit = new QToolButton;
     edit->setObjectName("editQuickClasses");
-    customize->setIconText("Edit…");
+    this->customize = customize;
     edit->setDefaultAction(customize);
     edit->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    edit->setAccessibleName("Customize quick classes");
     edit->setFocusPolicy(Qt::NoFocus);
     header->addWidget(edit);
     layout->addLayout(header);
@@ -65,6 +68,7 @@ QuickClasses::QuickClasses(QComboBox &classes, QSettings &settings, QAction *cus
         button->setObjectName(QString("quickClass%1").arg(i + 1));
         button->setFocusPolicy(Qt::NoFocus);
         button->setCheckable(true);
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         buttons.append(button);
         auto *shortcut = new QShortcut(QKeySequence(Qt::Key_1 + i), button);
@@ -78,7 +82,24 @@ QuickClasses::QuickClasses(QComboBox &classes, QSettings &settings, QAction *cus
         connect(shortcut, &QShortcut::activated, this, choose);
     }
     connect(&classes, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { updateSelection(); });
+    retranslate();
     hide();
+}
+
+void QuickClasses::retranslate()
+{
+    title->setText(tx("Quick classes"));
+    customize->setIconText(tx("Edit…"));
+    edit->setText(customize->iconText());
+    edit->setAccessibleName(tx("Customize quick classes"));
+    updateButtons();
+}
+
+void QuickClasses::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::LanguageChange)
+        retranslate();
 }
 
 void QuickClasses::updateSelection()
@@ -132,8 +153,9 @@ void QuickClasses::updateButtons()
             continue;
         const auto name = classes.itemText(classes.findData(ids[i]));
         button->setText(QString("%1   %2").arg(i + 1).arg(name));
+        button->setIcon(classes.itemIcon(classes.findData(ids[i])));
         button->setShortcut(QKeySequence());
-        button->setToolTip(QString("Key %1 · %2 (ID %3)").arg(i + 1).arg(name).arg(ids[i]));
+        button->setToolTip(tx("Key %1 · %2 (ID %3)").arg(i + 1).arg(name).arg(ids[i]));
         const bool single = i % 2 == 0 && i + 1 == ids.size();
         grid->addWidget(button, i / 2, i % 2, 1, single ? 2 : 1);
     }
@@ -146,7 +168,7 @@ void QuickClasses::configure()
     if (ids.isEmpty())
         return;
     QDialog dialog(this);
-    dialog.setWindowTitle("Customize Quick Classes");
+    dialog.setWindowTitle(tx("Customize Quick Classes"));
     auto *form = new QFormLayout(&dialog);
     auto *count = new QComboBox;
     count->setObjectName("quickClassCount");
@@ -154,7 +176,7 @@ void QuickClasses::configure()
     for (int i = 1; i <= maximum; ++i)
         count->addItem(QString::number(i), i);
     count->setCurrentIndex(ids.size() - 1);
-    form->addRow("Buttons shown", count);
+    form->addRow(tx("Buttons shown"), count);
 
     QVector<int> order = ids;
     for (int i = 0; order.size() < maximum && i < classes.count(); ++i) {
@@ -170,12 +192,12 @@ void QuickClasses::configure()
         pick->setMinimumContentsLength(18);
         for (int row = 0; row < classes.count(); ++row) {
             const int id = classes.itemData(row).toInt();
-            pick->addItem(QString("%1  ·  ID %2").arg(classes.itemText(row)).arg(id), id);
+            pick->addItem(classes.itemIcon(row), QString("%1  ·  ID %2").arg(classes.itemText(row)).arg(id), id);
         }
         pick->setCurrentIndex(pick->findData(order[i]));
         pick->setEnabled(i < ids.size());
         picks.append(pick);
-        form->addRow(QString("Key %1").arg(i + 1), pick);
+        form->addRow(tx("Key %1").arg(i + 1), pick);
         connect(pick, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, [&, i, pick] {
             const int id = pick->currentData().toInt();
             const int other = order.indexOf(id);
@@ -191,7 +213,7 @@ void QuickClasses::configure()
         for (int i = 0; i < picks.size(); ++i)
             picks[i]->setEnabled(i <= last);
     });
-    auto *hint = new QLabel("Choosing an assigned class swaps the two keys. These shortcuts apply to this project.");
+    auto *hint = new QLabel(tx("Choosing an assigned class swaps the two keys. These shortcuts apply to this project."));
     hint->setWordWrap(true);
     form->addRow(hint);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);

@@ -1,4 +1,6 @@
 #include "workbench_queue.h"
+#include "i18n.h"
+#include "theme.h"
 
 #include <QFileInfo>
 #include <QImageReader>
@@ -46,7 +48,7 @@ QVariant ImageQueueModel::data(const QModelIndex &index, int role) const
         if (role == GroupExpanded)
             return !collapsed.contains(video);
         if (role == GroupCount)
-            return QString("%1 / %2 images").arg(groupCounts.value(video)).arg(groupTotals.value(video));
+            return tx("%1 / %2 images").arg(groupCounts.value(video)).arg(groupTotals.value(video));
         if (role == Qt::DisplayRole || role == Qt::ToolTipRole)
             return groupNames.value(video);
         return role == Qt::UserRole ? QVariant(-1) : QVariant();
@@ -272,11 +274,12 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
     const auto r = option.rect.adjusted(2, 1, -2, -1);
     p->save();
     p->setClipRect(r);
+    const auto &theme = Theme::colors();
     if (index.data(ImageQueueModel::HeaderVideo).isValid()) {
         p->setPen(Qt::NoPen);
-        p->setBrush(QColor("#e2ebe4"));
+        p->setBrush(theme.queueHeader);
         p->drawRoundedRect(r, 5, 5);
-        p->setBrush(QColor("#244633"));
+        p->setBrush(theme.queueHeaderText);
         p->save();
         p->translate(r.left() + 13, r.center().y());
         p->setRenderHint(QPainter::Antialiasing);
@@ -285,7 +288,7 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
         const QPointF arrow[] = { { -3, -5 }, { 3, 0 }, { -3, 5 } };
         p->drawPolygon(arrow, 3);
         p->restore();
-        p->setPen(QColor("#244633"));
+        p->setPen(theme.queueHeaderText);
         const QRect title(r.left() + 24, r.top() + 2, qMax(0, r.width() - 29), r.height() / 2);
         auto font = option.font;
         font.setBold(true);
@@ -302,11 +305,11 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
     const bool selected = option.state & QStyle::State_Selected;
     if (selected || (option.state & QStyle::State_MouseOver)) {
         p->setPen(Qt::NoPen);
-        p->setBrush(selected ? QColor("#e1eedc") : QColor("#edf1eb"));
+        p->setBrush(selected ? theme.soft : theme.queueHover);
         p->drawRoundedRect(r, 5, 5);
     }
     const QRect tile(r.left() + 6, r.center().y() - 17, 46, 34);
-    p->fillRect(tile, QColor("#344139"));
+    p->fillRect(tile, theme.queueTile);
     const auto key = image.source + (image.upright ? "/upright" : "/raw") + QString::fromLatin1(image.digest);
     if (const auto *pixmap = thumbnails.object(key)) {
         if (!pixmap->isNull()) {
@@ -320,22 +323,22 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
     }
     const int left = tile.right() + 9;
     const int width = qMax(0, r.right() - left - 5);
-    p->setPen(QColor("#1d2921"));
+    p->setPen(theme.text);
     const QRect title(left, r.top() + 2, width, r.height() / 2);
-    const auto name = image.videoId ? QString("Frame %1 · Scene %2").arg(image.frame).arg(image.scene)
+    const auto name = image.videoId ? tx("Frame %1 · Scene %2").arg(image.frame).arg(image.scene)
                                     : QFileInfo(image.relative).fileName();
     p->drawText(title, Qt::AlignLeft | Qt::AlignVCenter, option.fontMetrics.elidedText(name, Qt::ElideMiddle, width));
     const auto pending = std::count_if(image.boxes.cbegin(), image.boxes.cend(),
                                        [](const Box &box) { return box.origin == "pending"; });
-    p->setPen(QColor("#536359"));
-    const auto status = image.inference == "error" ? QString("Inference error")
-        : !image.issues.isEmpty()                  ? QString("Label issues")
-        : image.empty && pending                   ? QString("Empty · check")
-        : pending                                  ? QString::number(pending) + " pending"
-        : image.reviewed                           ? "Reviewed"
-        : image.empty                              ? "Marked empty"
-        : ImageQueueModel::isUnlabeled(image)      ? "Unlabeled"
-                                                   : "Labeled";
+    p->setPen(theme.muted);
+    const auto status = image.inference == "error" ? tx("Inference error")
+        : !image.issues.isEmpty()                  ? tx("Label issues")
+        : image.empty && pending                   ? tx("Empty · check")
+        : pending                                  ? tx("%1 pending").arg(pending)
+        : image.reviewed                           ? tx("Reviewed")
+        : image.empty                              ? tx("Marked empty")
+        : ImageQueueModel::isUnlabeled(image)      ? tx("Unlabeled")
+                                                   : tx("Labeled");
     p->drawText(QRect(left, title.bottom(), width, title.height()), Qt::AlignVCenter | Qt::AlignLeft, status);
     p->restore();
 }

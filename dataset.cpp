@@ -1,4 +1,6 @@
 #include "dataset.h"
+#include "i18n.h"
+#include "theme.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -398,7 +400,7 @@ bool Dataset::create(const QString &database, const QString &filename, const Pro
         if (!project.importYaml(filename, progress, uprightLabels))
             return false;
     }
-    if (progress && !progress(-1, "Publishing project"))
+    if (progress && !progress(-1, TX_NOOP("Publishing project")))
         return false;
 #ifdef Q_OS_WIN
     // QTemporaryFile keeps its native handle open even after close() on Windows.
@@ -438,7 +440,7 @@ QString Dataset::publishVideo(QTemporaryDir &stage, const QString &directory,
               "frame=CAST(substr(relative,25,10) AS INTEGER)");
         transaction.commit();
     }
-    if (progress && !progress(frameCount, "Publishing video project"))
+    if (progress && !progress(frameCount, TX_NOOP("Publishing video project")))
         return {};
     publish(stage.path(), root);
     stage.setAutoRemove(false);
@@ -604,7 +606,7 @@ bool Dataset::importYaml(const QString &filename, const Progress &progress, bool
     }
     if (seen.isEmpty())
         fail("Dataset does not contain any images.");
-    if (progress && !progress(seen.size(), "Saving project"))
+    if (progress && !progress(seen.size(), TX_NOOP("Saving project")))
         return false;
     transaction.commit();
     return true;
@@ -617,6 +619,32 @@ QMap<int, QString> Dataset::classes() const
     while (rows.next())
         result.insert(rows.value(0).toInt(), rows.value(1).toString());
     return result;
+}
+
+QMap<int, QColor> Dataset::classColors() const
+{
+    // Stored as metadata so that projects stay readable by earlier versions.
+    QMap<int, QColor> result;
+    auto row = query(db, "SELECT value FROM metadata WHERE name='class_colors'");
+    const auto stored = row.next() ? QJsonDocument::fromJson(row.value(0).toString().toUtf8()).object() : QJsonObject();
+    row.finish();
+    const auto names = classes();
+    for (auto it = names.cbegin(); it != names.cend(); ++it) {
+        const QColor color(stored.value(QString::number(it.key())).toString());
+        result.insert(it.key(), color.isValid() ? color : defaultClassColor(it.key()));
+    }
+    return result;
+}
+
+void Dataset::setClassColors(const QMap<int, QColor> &colors)
+{
+    QJsonObject stored;
+    const auto names = classes();
+    for (auto it = colors.cbegin(); it != colors.cend(); ++it)
+        if (names.contains(it.key()) && it.value().isValid())
+            stored.insert(QString::number(it.key()), it.value().name());
+    query(db, "INSERT OR REPLACE INTO metadata(name,value) VALUES ('class_colors',?)",
+          { QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)) });
 }
 
 qint64 Dataset::nextClassId() const
@@ -1058,7 +1086,7 @@ int Dataset::appendVideo(QTemporaryDir &stage, int frameCount, const Progress &p
     const QRegularExpression pattern("^s([0-9]+)_f([0-9]+)\\.jpg$");
     int processed = 0;
     for (const auto &name : files) {
-        if (progress && !progress(processed++, "Checking new frames"))
+        if (progress && !progress(processed++, TX_NOOP("Checking new frames")))
             return 0;
         const auto match = pattern.match(name);
         bool ok = false;
@@ -1075,7 +1103,7 @@ int Dataset::appendVideo(QTemporaryDir &stage, int frameCount, const Progress &p
               "VALUES (?,?,'train',?,?,'missing','',0,?,?,?,?)",
               { absolute(base, relative), relative, size.width(), size.height(), fingerprint(file), scene, frame, id });
     }
-    if (progress && !progress(processed, "Adding video to project"))
+    if (progress && !progress(processed, TX_NOOP("Adding video to project")))
         return 0;
     const auto parent = QFileInfo(destination).absolutePath();
     if (!QDir().mkpath(parent) || !within(QFileInfo(base).canonicalFilePath(), QFileInfo(parent).canonicalFilePath()))
@@ -1111,7 +1139,7 @@ bool Dataset::relocate(const QString &directory, const Progress &progress, bool 
     const bool separateMedia = videos().value(1).folder != "images/train";
     int processed = 0;
     for (auto image : snapshot) {
-        if (progress && !progress(processed++, "Verifying files"))
+        if (progress && !progress(processed++, TX_NOOP("Verifying files")))
             return false;
         const auto base = image.videoId && separateMedia ? media : target;
         image.source = absolute(base, image.relative);
@@ -1322,7 +1350,7 @@ QString Dataset::exportTo(const QString &destination, const Progress &progress, 
     QSet<QString> outputs;
     int processed = 0;
     for (const auto &image : snapshot) {
-        if (progress && !progress(processed++, "Checking and staging images"))
+        if (progress && !progress(processed++, TX_NOOP("Checking and staging images")))
             return { };
         if (!report.splits.contains(image.id))
             continue;
@@ -1418,7 +1446,7 @@ QString Dataset::exportTo(const QString &destination, const Progress &progress, 
         if (!worker.waitForStarted())
             fail(worker.errorString());
         while (worker.state() != QProcess::NotRunning) {
-            if (progress && !progress(processed, "Verifying with Ultralytics")) {
+            if (progress && !progress(processed, TX_NOOP("Verifying with Ultralytics"))) {
                 worker.kill();
                 worker.waitForFinished();
                 return { };
@@ -1429,7 +1457,7 @@ QString Dataset::exportTo(const QString &destination, const Progress &progress, 
             fail("Training loader verification failed.\n" + read(job.filePath("log")).right(1800));
         report.warnings.append("Verified with the Ultralytics training loader.");
     }
-    if (progress && !progress(processed, "Publishing export"))
+    if (progress && !progress(processed, TX_NOOP("Publishing export")))
         return { };
     publish(stage.path(), target);
     stage.setAutoRemove(false);

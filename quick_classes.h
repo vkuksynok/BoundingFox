@@ -6,7 +6,9 @@
 #include <functional>
 
 class QComboBox;
+class QEvent;
 class QGridLayout;
+class QLabel;
 class QSettings;
 class QToolButton;
 
@@ -16,7 +18,14 @@ public:
     void reload(const QString &projectKey, const QMap<int, int> &merges = { });
     void configure();
 
+protected:
+    void changeEvent(QEvent *event) override;
+
 private:
+    void retranslate();
+    QLabel *title;
+    QToolButton *edit;
+    QAction *customize;
     static constexpr int limit = 4;
     QComboBox &classes;
     QSettings &settings;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QHash>
 #include <QImage>
 #include <QMap>
@@ -90,6 +91,9 @@ public:
                                 const Progress &progress = { });
     QVector<Image> images(bool includeSuggestions = true, bool includeRemoved = false, int videoId = -1) const;
     QMap<int, QString> classes() const;
+    // Display color of every class. Classes without a stored color get a default.
+    QMap<int, QColor> classColors() const;
+    void setClassColors(const QMap<int, QColor> &colors);
     qint64 nextClassId() const;
     void updateClasses(const QMap<int, QString> &original, const QMap<int, QString> &names,
                        const QMap<int, int> &merges = {});

@@ -10,7 +10,8 @@ if(TARGET yaml-cpp::yaml-cpp AND NOT TARGET yaml-cpp)
 endif()
 find_package(Threads REQUIRED)
 set(CMAKE_AUTORCC ON)
-add_library(annotator_core STATIC dataset.cpp batch_prediction.cpp workbench_queue.cpp project_tools.cpp)
+add_library(annotator_core STATIC dataset.cpp batch_prediction.cpp workbench_queue.cpp project_tools.cpp
+            i18n.cpp translations_uk.cpp theme.cpp)
 target_include_directories(annotator_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(annotator_core PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Sql yaml-cpp Threads::Threads)
 add_library(boundingfox_window STATIC main.cpp class_editor.cpp quick_classes.cpp)
@@ -38,6 +39,8 @@ if(BUILD_TESTING)
                  COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality_checks.py
                          $<TARGET_FILE:BoundingFox>)
         set_tests_properties(quality_checks PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+        add_test(NAME translations
+                 COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/translations.py)
         add_test(NAME project_roundtrip
                  COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/project_roundtrip.py
                          $<TARGET_FILE:BoundingFox>)

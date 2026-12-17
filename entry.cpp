@@ -1,5 +1,6 @@
 #include "editor.h"
 #include "dataset.h"
+#include "i18n.h"
 #include <QApplication>
 #include <QFileInfo>
 #include <stdexcept>
@@ -42,6 +43,8 @@ int main(int argc, char **argv)
             qInfo("%s", qPrintable(Dataset(args[2]).exportTo(args[3], { }, options)));
             return 0;
         }
+        // Before the window is built so that its first text is already in the chosen language.
+        Language::apply(Language::preference());
         auto window = createEditor(args.size() == 2 ? args[1] : QString());
         window->show();
         return app.exec();

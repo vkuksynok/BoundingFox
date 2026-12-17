@@ -1,15 +1,20 @@
 #include "class_editor.h"
+#include "i18n.h"
+#include "theme.h"
 
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QHeaderView>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
-#include <QSignalBlocker>
-#include <QTableWidget>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <limits>
 
@@ -21,22 +26,56 @@ struct Counts {
     int total() const { return annotations + pending + excluded; }
 };
 
-QString askName(QWidget *parent, const QMap<int, QString> &names, int id = -1)
+struct NamedColor {
+    QString name;
+    QColor color;
+};
+
+void paintColorButton(QAbstractButton *button, const QColor &color)
 {
+    button->setStyleSheet(QString("QAbstractButton { background: %1; border: 1px solid %2; border-radius: 5px; }"
+                                  "QAbstractButton:hover { border: 2px solid palette(highlight); }")
+                              .arg(color.name(), color.darker(150).name()));
+}
+
+bool pickColor(QWidget *owner, QColor &color)
+{
+    const auto chosen = QColorDialog::getColor(color, owner, tx("Class color"));
+    if (!chosen.isValid() || chosen == color)
+        return false;
+    color = chosen;
+    return true;
+}
+
+// Name and color of a new class, or a new name for an existing one, as in the CVAT label form.
+std::optional<NamedColor> askName(QWidget *parent, const QMap<int, QString> &names, int id, QColor color)
+{
+    const bool adding = !names.contains(id);
     QDialog dialog(parent);
-    dialog.setWindowTitle(id < 0 ? "Add Class" : "Rename Class");
+    dialog.setWindowTitle(adding ? tx("Add Class") : tx("Rename Class"));
     auto *layout = new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("Class name"));
+    layout->addWidget(new QLabel(tx("Class name")));
+    auto *row = new QHBoxLayout;
     auto *field = new QLineEdit(names.value(id));
     field->setObjectName("className");
     field->selectAll();
-    layout->addWidget(field);
+    row->addWidget(field, 1);
+    auto *swatch = new QPushButton;
+    swatch->setObjectName("classColorPicker");
+    swatch->setToolTip(tx("Choose the class color"));
+    swatch->setAccessibleName(tx("Class color"));
+    swatch->setFixedSize(34, 26);
+    swatch->setAutoDefault(false);
+    paintColorButton(swatch, color);
+    row->addWidget(swatch);
+    layout->addLayout(row);
     auto *hint = new QLabel;
     layout->addWidget(hint);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto *ok = buttons->button(QDialogButtonBox::Ok);
-    ok->setText(id < 0 ? "Add class" : "Rename");
+    ok->setText(adding ? tx("Add class") : tx("Save"));
     layout->addWidget(buttons);
+    const QColor initial = color;
     const auto validate = [&] {
         const auto name = field->text().trimmed();
         bool duplicate = false;
@@ -46,25 +85,34 @@ QString askName(QWidget *parent, const QMap<int, QString> &names, int id = -1)
                 break;
             }
         }
-        hint->setText(duplicate    ? "This class name already exists."
-                          : id < 0 ? "Use a unique name for this project."
-                                   : "All boxes will keep their class ID.");
-        ok->setEnabled(!name.isEmpty() && !duplicate && name != names.value(id));
+        hint->setText(duplicate ? tx("This class name already exists.")
+                          : adding ? tx("Use a unique name for this project.")
+                                   : tx("All boxes will keep their class ID."));
+        ok->setEnabled(!name.isEmpty() && !duplicate && (name != names.value(id) || color != initial));
     };
+    QObject::connect(swatch, &QPushButton::clicked, &dialog, [&] {
+        if (pickColor(&dialog, color)) {
+            paintColorButton(swatch, color);
+            validate();
+        }
+    });
     QObject::connect(field, &QLineEdit::textChanged, &dialog, validate);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     validate();
-    dialog.setMinimumWidth(360);
-    return dialog.exec() == QDialog::Accepted ? field->text().trimmed() : QString();
+    dialog.setMinimumWidth(380);
+    if (dialog.exec() != QDialog::Accepted)
+        return std::nullopt;
+    return NamedColor { field->text().trimmed(), color };
 }
 
-int mergeTarget(QWidget *parent, const QMap<int, QString> &names, int source, int count)
+int mergeTarget(QWidget *parent, const QMap<int, QString> &names, const QMap<int, QColor> &colors, int source,
+                int count)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle("Merge Classes");
+    dialog.setWindowTitle(tx("Merge Classes"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *prompt = new QLabel(QString("Move %1 boxes from “%2” into").arg(count).arg(names.value(source)));
+    auto *prompt = new QLabel(tx("Move %1 boxes from “%2” into").arg(count).arg(names.value(source)));
     prompt->setTextFormat(Qt::PlainText);
     prompt->setWordWrap(true);
     layout->addWidget(prompt);
@@ -72,10 +120,11 @@ int mergeTarget(QWidget *parent, const QMap<int, QString> &names, int source, in
     target->setObjectName("mergeTarget");
     for (auto it = names.cbegin(); it != names.cend(); ++it)
         if (it.key() != source)
-            target->addItem(QString("%1 · %2").arg(it.key()).arg(it.value()), it.key());
+            target->addItem(colorSwatch(colors.value(it.key())), QString("%1 · %2").arg(it.key()).arg(it.value()),
+                            it.key());
     layout->addWidget(target);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText("Merge");
+    buttons->button(QDialogButtonBox::Ok)->setText(tx("Merge"));
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -84,21 +133,30 @@ int mergeTarget(QWidget *parent, const QMap<int, QString> &names, int source, in
 }
 }
 
-std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QString> &original, qint64 next,
+std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QString> &original,
+                                             const QMap<int, QColor> &colors, qint64 next,
                                              const QVector<Image> &images, int active, bool quickAdd)
 {
-    ClassEdits edits { original, { }, -1 };
+    ClassEdits edits { original, { }, colors, -1 };
     auto &names = edits.names;
+    for (auto it = original.cbegin(); it != original.cend(); ++it)
+        if (!edits.colors.value(it.key()).isValid())
+            edits.colors.insert(it.key(), defaultClassColor(it.key()));
+    const auto originalColors = edits.colors;
+    int lastAdded = -1;
     const auto addClass = [&](QWidget *owner) {
         if (next > std::numeric_limits<int>::max()) {
-            QMessageBox::information(owner, "Add Class", "No more class IDs are available.");
+            QMessageBox::information(owner, tx("Add Class"), tx("No more class IDs are available."));
             return -1;
         }
-        const auto name = askName(owner, names);
-        if (name.isEmpty())
+        const int id = int(next);
+        const auto choice = askName(owner, names, id, defaultClassColor(id));
+        if (!choice)
             return -1;
-        const int id = int(next++);
-        names.insert(id, name);
+        ++next;
+        names.insert(id, choice->name);
+        edits.colors.insert(id, choice->color);
+        lastAdded = id;
         return id;
     };
     if (quickAdd) {
@@ -124,86 +182,45 @@ std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QS
     }
 
     QDialog dialog(parent);
-    dialog.setWindowTitle("Manage Classes");
+    dialog.setWindowTitle(tx("Manage Classes"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *table = new QTableWidget(0, 5);
-    table->setObjectName("projectClasses");
-    table->setHorizontalHeaderLabels({ "ID", "Class name", "Annotations", "Pending", "On removed images" });
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setSelectionMode(QAbstractItemView::SingleSelection);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->verticalHeader()->hide();
-    table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    layout->addWidget(table);
-    auto *actions = new QHBoxLayout;
-    auto *add = new QPushButton("Add…");
-    auto *rename = new QPushButton("Rename…");
-    auto *merge = new QPushButton("Merge into…");
-    auto *remove = new QPushButton("Delete");
-    for (auto *button : { add, rename, merge, remove }) {
-        actions->addWidget(button);
-        button->setAutoDefault(false);
-    }
-    actions->addStretch();
-    layout->addLayout(actions);
-    auto *hint = new QLabel;
+    auto *top = new QHBoxLayout;
+    auto *title = new QLabel(tx("Project classes"));
+    auto font = title->font();
+    font.setBold(true);
+    font.setPointSizeF(font.pointSizeF() * 1.15);
+    title->setFont(font);
+    top->addWidget(title);
+    top->addStretch();
+    auto *add = new QPushButton(tx("+ Add class"));
+    add->setObjectName("addProjectClass");
+    add->setAutoDefault(false);
+    top->addWidget(add);
+    layout->addLayout(top);
+
+    auto *scroll = new QScrollArea;
+    scroll->setObjectName("projectClasses");
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *list = new QWidget;
+    auto *cards = new QVBoxLayout(list);
+    cards->setContentsMargins(0, 0, 4, 0);
+    cards->setSpacing(6);
+    cards->addStretch();
+    scroll->setWidget(list);
+    layout->addWidget(scroll, 1);
+    auto *hint = new QLabel(tx("Click a color to change it. A class with boxes cannot be deleted: merge it into "
+                               "another class to keep its boxes. Changes apply after Save."));
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
 
-    const auto selected = [&] {
-        const auto *item = table->item(table->currentRow(), 0);
-        return item ? item->data(Qt::DisplayRole).toInt() : -1;
+    QVector<QWidget *> shown;
+    std::function<void(int)> reload;
+    const auto updateSave = [&] {
+        buttons->button(QDialogButtonBox::Save)->setEnabled(names != original || edits.colors != originalColors);
     };
-    const auto updateActions = [&] {
-        const int id = selected();
-        const bool multiple = id >= 0 && names.size() > 1;
-        const bool used = usage.value(id).total() > 0;
-        rename->setEnabled(id >= 0);
-        merge->setEnabled(multiple);
-        remove->setEnabled(multiple && !used);
-        buttons->button(QDialogButtonBox::Save)->setEnabled(names != original);
-        hint->setText(!multiple  ? "A project must keep at least one class."
-                          : used ? "This class is in use. Merge it into another class to keep all its boxes."
-                                 : "This class has no boxes and can be deleted.");
-    };
-    const auto reload = [&](int id) {
-        const QSignalBlocker block(table);
-        table->setRowCount(0);
-        for (auto it = names.cbegin(); it != names.cend(); ++it) {
-            const int row = table->rowCount();
-            table->insertRow(row);
-            const auto counts = usage.value(it.key());
-            const QVariantList cells { it.key(), it.value(), counts.annotations, counts.pending, counts.excluded };
-            for (int col = 0; col < cells.size(); ++col) {
-                auto *item = new QTableWidgetItem;
-                item->setData(Qt::DisplayRole, cells[col]);
-                table->setItem(row, col, item);
-            }
-            if (it.key() == id)
-                table->setCurrentCell(row, 1);
-        }
-        if (const auto *item = table->currentItem())
-            table->scrollToItem(item);
-        updateActions();
-    };
-    QObject::connect(table, &QTableWidget::currentCellChanged, &dialog, updateActions);
-    QObject::connect(add, &QPushButton::clicked, &dialog, [&] {
-        const int id = addClass(&dialog);
-        if (id >= 0)
-            reload(id);
-    });
-    QObject::connect(rename, &QPushButton::clicked, &dialog, [&] {
-        const int id = selected();
-        const auto name = askName(&dialog, names, id);
-        if (!name.isEmpty()) {
-            names[id] = name;
-            reload(id);
-        }
-    });
-    QObject::connect(table, &QTableWidget::cellDoubleClicked, rename, &QPushButton::click);
     const auto drop = [&](int id, int target) {
         // Collapse chained merges. Only IDs already stored in the database need moving.
         for (auto it = edits.merges.begin(); it != edits.merges.end();) {
@@ -225,14 +242,118 @@ std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QS
             dest.excluded += old.excluded;
         }
         names.remove(id);
-        reload(target >= 0 ? target : names.firstKey());
+        edits.colors.remove(id);
+        reload(target >= 0 ? target : -1);
     };
-    QObject::connect(remove, &QPushButton::clicked, &dialog, [&] { drop(selected(), -1); });
-    QObject::connect(merge, &QPushButton::clicked, &dialog, [&] {
-        const int id = selected();
-        const int target = mergeTarget(&dialog, names, id, usage.value(id).total());
-        if (target >= 0)
-            drop(id, target);
+    reload = [&](int focus) {
+        // Hide replaced cards now and delete them later: a card's own button may be running this.
+        for (auto *card : shown) {
+            card->hide();
+            card->setObjectName({ });
+            cards->removeWidget(card);
+            card->deleteLater();
+        }
+        shown.clear();
+        QWidget *focused = nullptr;
+        for (auto it = names.cbegin(); it != names.cend(); ++it) {
+            const int id = it.key();
+            const auto counts = usage.value(id);
+            const auto color = edits.colors.value(id, defaultClassColor(id));
+            auto *card = new QFrame(list);
+            card->setObjectName(QString("classCard%1").arg(id));
+            card->setProperty("classId", id);
+            card->setProperty("annotations", counts.annotations);
+            card->setProperty("pending", counts.pending);
+            card->setProperty("excluded", counts.excluded);
+            const bool highlighted = id == active || id == focus;
+            // The button rule keeps native padding, which a parent style sheet otherwise drops.
+            card->setStyleSheet(QString("#%1 { background: palette(base); border: 1px solid %2; border-left: 7px solid %3;"
+                                        " border-radius: 5px; } #%1 QPushButton { padding: 4px 10px; }")
+                                    .arg(card->objectName(), highlighted ? "palette(highlight)" : "palette(mid)",
+                                         color.name()));
+            auto *row = new QHBoxLayout(card);
+            row->setContentsMargins(10, 7, 8, 7);
+            auto *swatch = new QToolButton;
+            swatch->setObjectName("classColor");
+            swatch->setFixedSize(28, 28);
+            swatch->setToolTip(tx("Change color"));
+            swatch->setAccessibleName(tx("Class color"));
+            paintColorButton(swatch, color);
+            row->addWidget(swatch);
+            auto *text = new QVBoxLayout;
+            text->setSpacing(1);
+            auto *name = new QLabel(it.value());
+            name->setObjectName("className");
+            name->setTextFormat(Qt::PlainText);
+            auto bold = name->font();
+            bold.setBold(true);
+            name->setFont(bold);
+            text->addWidget(name);
+            auto details = tx("ID %1 · annotations: %2 · pending: %3 · on removed images: %4")
+                               .arg(id)
+                               .arg(counts.annotations)
+                               .arg(counts.pending)
+                               .arg(counts.excluded);
+            if (!original.contains(id))
+                details += " · " + tx("new");
+            auto *usageLabel = new QLabel(details);
+            usageLabel->setObjectName("classUsage");
+            usageLabel->setEnabled(false);
+            usageLabel->setWordWrap(true);
+            text->addWidget(usageLabel);
+            row->addLayout(text, 1);
+            auto *rename = new QPushButton(tx("Rename…"));
+            rename->setObjectName("renameClass");
+            auto *merge = new QPushButton(tx("Merge into…"));
+            merge->setObjectName("mergeClass");
+            auto *remove = new QPushButton(tx("Delete"));
+            remove->setObjectName("deleteClass");
+            const bool multiple = names.size() > 1;
+            merge->setEnabled(multiple);
+            remove->setEnabled(multiple && !counts.total());
+            remove->setToolTip(!multiple        ? tx("A project must keep at least one class.")
+                                   : counts.total() ? tx("This class is in use. Merge it into another class to keep all its boxes.")
+                                                    : tx("This class has no boxes and can be deleted."));
+            for (auto *button : { rename, merge, remove }) {
+                button->setAutoDefault(false);
+                button->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+                row->addWidget(button);
+            }
+            QObject::connect(swatch, &QToolButton::clicked, &dialog, [&, id] {
+                auto chosen = edits.colors.value(id);
+                if (pickColor(&dialog, chosen)) {
+                    edits.colors[id] = chosen;
+                    reload(id);
+                }
+            });
+            QObject::connect(rename, &QPushButton::clicked, &dialog, [&, id] {
+                const auto choice = askName(&dialog, names, id, edits.colors.value(id));
+                if (choice) {
+                    names[id] = choice->name;
+                    edits.colors[id] = choice->color;
+                    reload(id);
+                }
+            });
+            QObject::connect(merge, &QPushButton::clicked, &dialog, [&, id] {
+                const int target = mergeTarget(&dialog, names, edits.colors, id, usage.value(id).total());
+                if (target >= 0)
+                    drop(id, target);
+            });
+            QObject::connect(remove, &QPushButton::clicked, &dialog, [&, id] { drop(id, -1); });
+            cards->insertWidget(cards->count() - 1, card);
+            shown.append(card);
+            if (highlighted && (id == focus || !focused))
+                focused = card;
+        }
+        if (focused)
+            QMetaObject::invokeMethod(scroll, [scroll, focused] { scroll->ensureWidgetVisible(focused); },
+                                      Qt::QueuedConnection);
+        updateSave();
+    };
+    QObject::connect(add, &QPushButton::clicked, &dialog, [&] {
+        const int id = addClass(&dialog);
+        if (id >= 0)
+            reload(id);
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
@@ -241,12 +362,12 @@ std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QS
             if (!names.contains(it.key())) {
                 changes.append(edits.merges.contains(it.key())
                                    ? it.value() + " → " + names.value(edits.merges.value(it.key()))
-                                   : "Delete “" + it.value() + "”");
+                                   : tx("Delete “%1”").arg(it.value()));
             }
         }
         if (!changes.isEmpty()) {
-            QMessageBox confirm(QMessageBox::Question, "Save class changes?",
-                                "Merging or deleting classes clears the undo history for this project.",
+            QMessageBox confirm(QMessageBox::Question, tx("Save class changes?"),
+                                tx("Merging or deleting classes clears the undo history for this project."),
                                 QMessageBox::Save | QMessageBox::Cancel, &dialog);
             confirm.setTextFormat(Qt::PlainText);
             confirm.setInformativeText(changes.join('\n'));
@@ -254,12 +375,12 @@ std::optional<ClassEdits> editProjectClasses(QWidget *parent, const QMap<int, QS
             if (confirm.exec() != QMessageBox::Save)
                 return;
         }
-        if (!original.contains(selected()))
-            edits.draw = selected();
+        if (names.contains(lastAdded))
+            edits.draw = lastAdded;
         dialog.accept();
     });
-    reload(active);
-    dialog.resize(680, 440);
+    reload(-1);
+    dialog.resize(780, 480);
     if (dialog.exec() != QDialog::Accepted)
         return std::nullopt;
     return edits;

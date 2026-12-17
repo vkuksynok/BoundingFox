@@ -1,8 +1,11 @@
 #include "editor.h"
+#include "i18n.h"
+#include "theme.h"
 #include "batch_prediction.h"
 #include "project_tools.h"
 #include "workbench_queue.h"
 #include <QApplication>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QFile>
 #include <QAction>
@@ -11,6 +14,7 @@
 #include <QFileDialog>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -265,26 +269,40 @@ void exerciseClasses(const QDir &dir, const QString &yaml)
     bool usage = false;
     QTimer::singleShot(0, [&] {
         auto *dialog = QApplication::activeModalWidget();
-        auto *table = dialog->findChild<QTableWidget *>("projectClasses");
-        QPushButton *rename = nullptr;
-        for (auto *button : dialog->findChildren<QPushButton *>()) {
-            if (button->text() == "Delete")
-                usage = !button->isEnabled() && table->item(2, 2)->text() == "1";
-            if (button->text().startsWith("Rename"))
-                rename = button;
-        }
+        auto *card = dialog->findChild<QWidget *>("classCard2");
+        auto *remove = card->findChild<QPushButton *>("deleteClass");
+        auto *rename = card->findChild<QPushButton *>("renameClass");
+        usage = !remove->isEnabled() && card->property("annotations").toInt() == 1
+            && dialog->findChild<QWidget *>("classCard0")->findChild<QPushButton *>("deleteClass")->isEnabled() == false;
         QTimer::singleShot(0, [] {
             auto *editor = QApplication::activeModalWidget();
             editor->findChild<QLineEdit *>("className")->setText("Red fox");
             editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
         });
         rename->click();
+        // Change a color through the card's swatch.
+        QTimer::singleShot(0, [] {
+            auto *picker = qobject_cast<QColorDialog *>(QApplication::activeModalWidget());
+            if (picker) {
+                picker->setCurrentColor(QColor("#123456"));
+                picker->accept();
+            }
+        });
+        dialog->findChild<QWidget *>("classCard1")->findChild<QToolButton *>("classColor")->click();
         dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
     });
     manager->trigger();
     check(usage && category->currentText() == "Red fox" && boxes->item(1)->text().startsWith("Red fox"),
           "usage count, protection or rename failed");
     check(Dataset(path).classes().value(2) == "Red fox", "rename not persisted");
+    check(Dataset(path).classColors().value(1) == QColor("#123456"), "class color not persisted");
+    check(category->itemIcon(category->findData(1)).pixmap(14, 14).toImage().pixelColor(7, 7) == QColor("#123456"),
+          "class color missing from the class selector");
+    auto *labelTab = win->findChild<QListWidget *>("classVisibility");
+    check(labelTab && labelTab->count() == 3 && labelTab->item(2)->text().startsWith("Red fox"), "labels tab missing");
+    labelTab->item(0)->setCheckState(Qt::Unchecked);
+    check(boxes->item(0)->foreground().color() != boxes->item(1)->foreground().color(), "hidden class not marked");
+    labelTab->item(0)->setCheckState(Qt::Checked);
     check(quick->text().contains("Red fox"), "renamed class was not refreshed in quick panel");
     QTemporaryDir exports;
     check(exports.isValid(), "export folder");
@@ -318,20 +336,13 @@ void exerciseClasses(const QDir &dir, const QString &yaml)
     check(manager, "class manager not restored");
     const auto stageMerge = [] {
         auto *dialog = QApplication::activeModalWidget();
-        auto *table = dialog->findChild<QTableWidget *>("projectClasses");
-        table->setCurrentCell(2, 1);
-        for (auto *button : dialog->findChildren<QPushButton *>()) {
-            if (button->text().startsWith("Merge into")) {
-                QTimer::singleShot(0, [] {
-                    auto *editor = QApplication::activeModalWidget();
-                    auto *target = editor->findChild<QComboBox *>("mergeTarget");
-                    target->setCurrentIndex(target->findData(1));
-                    editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
-                });
-                button->click();
-                break;
-            }
-        }
+        QTimer::singleShot(0, [] {
+            auto *editor = QApplication::activeModalWidget();
+            auto *target = editor->findChild<QComboBox *>("mergeTarget");
+            target->setCurrentIndex(target->findData(1));
+            editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        });
+        dialog->findChild<QWidget *>("classCard2")->findChild<QPushButton *>("mergeClass")->click();
         return dialog->findChild<QDialogButtonBox *>();
     };
     QTimer::singleShot(0, [&] { stageMerge()->button(QDialogButtonBox::Cancel)->click(); });
@@ -382,6 +393,7 @@ void exerciseVideo(const QStringList &args)
     QTimer driver;
     bool opened = false, requested = false, previewed = false, accepted = false, completed = false, overview = false;
     bool appended = false;
+    QString startFolder;
     QObject::connect(&driver, &QTimer::timeout, window.get(), [&] {
         auto *modal = QApplication::activeModalWidget();
         if (!modal || qobject_cast<QProgressDialog *>(modal))
@@ -389,6 +401,7 @@ void exerciseVideo(const QStringList &args)
         const auto title = modal->windowTitle();
         if (auto *file = qobject_cast<QFileDialog *>(modal); file && !opened) {
             opened = true;
+            startFolder = file->directory().absolutePath();
             file->setDirectory(video.absolutePath());
             file->findChild<QLineEdit *>("fileNameEdit")->setText(video.fileName());
             QMetaObject::invokeMethod(file, "accept", Qt::QueuedConnection);
@@ -440,9 +453,12 @@ void exerciseVideo(const QStringList &args)
     auto *queue = window->findChild<QListView *>("imageQueue");
     check(queue && queue->model()->rowCount() == 8 && queue->currentIndex().row() == 1, "Nearby frame out of order");
     check(Dataset(source + "/project.sqlite").images().last().frame == 1, "Nearby frame not persisted");
+    const auto firstFolder = video.absolutePath();
+    check(QSettings().value("video/lastFolder").toString() == firstFolder, "video folder not remembered");
     video.setFile(args[4]);
     opened = false;
     trigger("Add Video");
+    check(QFileInfo(startFolder) == QFileInfo(firstFolder), "video dialog did not open in the last folder");
     auto *videos = window->findChild<QComboBox *>("videoFilter");
     check(appended && videos && videos->count() == 3 && videos->isVisible(), "Missing video selector");
     auto *model = queue->model();
@@ -488,6 +504,32 @@ void exerciseVideo(const QStringList &args)
     window->show();
     queue=window->findChild<QListView *>("imageQueue");
     check(queue->model()->rowCount()==7,"Reopening forgot collapsed groups");
+}
+
+void exerciseLanguageAndTheme(QMainWindow &win)
+{
+    const auto menuTitles = [&] {
+        QStringList titles;
+        for (auto *action : win.findChild<QMenuBar *>()->actions())
+            titles.append(action->text());
+        return titles;
+    };
+    auto *filter = win.findChild<QComboBox *>("selectedClass");
+    check(menuTitles().contains("Project") && filter, "English menu missing");
+    Language::apply("uk");
+    QApplication::processEvents();
+    check(menuTitles().contains(QString::fromUtf8("Проєкт")) && menuTitles().contains(QString::fromUtf8("Вигляд")),
+          "menus not translated live");
+    check(win.findChild<QToolButton *>("editQuickClasses")->text() == QString::fromUtf8("Змінити…"),
+          "quick class panel not translated live");
+    Language::apply("en");
+    QApplication::processEvents();
+    check(menuTitles().contains("Project") && !menuTitles().contains(QString::fromUtf8("Проєкт")),
+          "English not restored");
+    Theme::apply("dark");
+    check(Theme::colors().dark && QApplication::palette().color(QPalette::Window).lightness() < 80, "dark theme");
+    Theme::apply("light");
+    check(!Theme::colors().dark && QApplication::palette().color(QPalette::Window).lightness() > 160, "light theme");
 }
 
 void hold(QWidget *window, Qt::Key key)
@@ -550,6 +592,7 @@ int main(int argc, char **argv)
         win->activateWindow();
         QTest::qWait(100);
         check(win->windowTitle().contains("BoundingFox"), "old brand");
+        exerciseLanguageAndTheme(*win);
         auto *queue = win->findChild<QListView *>("imageQueue");
         QComboBox *filter = nullptr;
         for (auto *combo : win->findChildren<QComboBox *>())

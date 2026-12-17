@@ -3,7 +3,13 @@
 #include "class_editor.h"
 #include "quick_classes.h"
 #include "dataset.h"
+#include "i18n.h"
 #include "project_tools.h"
+#include "theme.h"
+#include <QActionGroup>
+#include <QDesktopServices>
+#include <QStyleHints>
+#include <QTabWidget>
 #include <QCheckBox>
 #include <QDir>
 #include <QFileInfo>
@@ -171,7 +177,8 @@ public:
         centerReviewBox(box, QTransform::fromScale(scale, scale));
     }
 
-    void showBoxes(const QVector<::Box> &boxes, int selected, const QString &name)
+    void showBoxes(const QVector<::Box> &boxes, int selected, const QString &name, const QMap<int, QColor> &colors,
+                   const QSet<int> &hidden)
     {
         for (auto *item : rectangles)
             delete item;
@@ -182,28 +189,33 @@ public:
         if (frame.isEmpty())
             return;
         for (int index = 0; index < boxes.size(); ++index) {
-            if (boxes[index].origin == "rejected") {
+            // Hidden classes are neither drawn nor clickable. A box selected in the list stays visible.
+            if (boxes[index].origin == "rejected" || (index != selected && hidden.contains(boxes[index].category))) {
                 rectangles.append(nullptr);
                 continue;
             }
             const bool pending = boxes[index].origin == "pending";
-            QPen pen(pending ? QColor("#ffd465") : QColor("#a2efb0"));
+            const auto color = colors.value(boxes[index].category, defaultClassColor(boxes[index].category));
+            QPen pen(color);
             if (pending)
                 pen.setStyle(Qt::DashLine);
             pen.setWidth(index == selected ? 3 : 2);
             pen.setCosmetic(true);
-            auto *rectangle = graphics.addRect(boxes[index].rect, pen);
+            auto fill = color;
+            fill.setAlpha(index == selected ? 46 : pending ? 0 : 18);
+            auto *rectangle = graphics.addRect(boxes[index].rect, pen, fill);
             rectangle->setZValue(index == selected ? 2 : 1);
             rectangles.append(rectangle);
         }
         if (selected >= 0 && selected < rectangles.size() && rectangles[selected]) {
+            const auto color = colors.value(boxes[selected].category, defaultClassColor(boxes[selected].category));
             auto *tag = new QGraphicsRectItem(rectangles[selected]);
             tag->setPen(Qt::NoPen);
-            tag->setBrush(QColor("#202923"));
+            tag->setBrush(color);
             tag->setFlag(QGraphicsItem::ItemIgnoresTransformations);
             tag->setPos(boxes[selected].rect.topLeft());
             auto *text = new QGraphicsSimpleTextItem(name, tag);
-            text->setBrush(Qt::white);
+            text->setBrush(textOn(color));
             text->setPos(4, 1);
             tag->setRect(text->boundingRect().adjusted(0, 0, 8, 2));
             for (const auto &corner : corners(boxes[selected].rect)) {
@@ -522,6 +534,67 @@ private:
     std::optional<int> resizeCorner;
 };
 
+// Project path in the status bar. Long paths are shortened in the middle, and a click opens the folder.
+class PathLabel final : public QLabel {
+public:
+    PathLabel()
+    {
+        setObjectName("projectPath");
+        setMinimumWidth(80);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    }
+
+    void setPath(const QString &file, const QString &placeholder)
+    {
+        path = file;
+        empty = placeholder;
+        setCursor(path.isEmpty() ? Qt::ArrowCursor : Qt::PointingHandCursor);
+        setToolTip(path.isEmpty() ? QString()
+                                  : QDir::toNativeSeparators(path) + "\n" + tx("Click to open the project folder"));
+        setAccessibleName(path.isEmpty() ? placeholder : tx("Project path: %1").arg(QDir::toNativeSeparators(path)));
+        updateGeometry();
+        update();
+    }
+
+    QSize sizeHint() const override
+    {
+        const auto text = path.isEmpty() ? empty : QDir::toNativeSeparators(path);
+        return { qMin(fontMetrics().horizontalAdvance(text) + 8, 520), QLabel::sizeHint().height() };
+    }
+
+protected:
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::Enter || event->type() == QEvent::Leave)
+            update();
+        return QLabel::event(event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        const bool link = underMouse() && !path.isEmpty();
+        auto font = painter.font();
+        font.setUnderline(link);
+        painter.setFont(font);
+        painter.setPen(link ? Theme::colors().link : palette().color(foregroundRole()));
+        const auto text = path.isEmpty() ? empty : QDir::toNativeSeparators(path);
+        painter.drawText(rect().adjusted(4, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text, Qt::ElideMiddle, width() - 8));
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && !path.isEmpty())
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+        QLabel::mousePressEvent(event);
+    }
+
+private:
+    QString path;
+    QString empty;
+};
+
 class Window : public QMainWindow {
 public:
     Window()
@@ -540,25 +613,27 @@ public:
         menu = new QMenuBar;
         menu->setNativeMenuBar(false);
         menu->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
-        auto *projectMenu = menu->addMenu("Project");
-        auto *editMenu = menu->addMenu("Edit");
-        auto *classesMenu = menu->addMenu("Classes");
+        auto *projectMenu = addMenu(menu, "Project");
+        auto *editMenu = addMenu(menu, "Edit");
+        auto *classesMenu = addMenu(menu, "Classes");
         addClassAction = action(classesMenu, "Add Class…", QKeySequence("Ctrl+Shift+N"), [this] { editClasses(true); });
         addClassAction->setAutoRepeat(false);
-        addClassAction->setToolTip("Add a project class and draw new boxes with it (Ctrl+Shift+N)");
+        tip(addClassAction, "Add a project class and draw new boxes with it (Ctrl+Shift+N)");
         manageClassesAction = action(classesMenu, "Manage Classes…", {}, [this] { editClasses(false); });
-        manageClassesAction->setToolTip("View counts, rename, merge or delete project classes");
+        tip(manageClassesAction, "View counts, colors, rename, merge or delete project classes");
         customizeClassesAction = action(classesMenu, "Customize Quick Classes…", {}, [this] { quickClasses->configure(); });
-        customizeClassesAction->setToolTip("Choose up to four classes for keys 1–4");
-        auto *modelMenu = menu->addMenu("Model");
+        tip(customizeClassesAction, "Choose up to four classes for keys 1–4");
+        auto *modelMenu = addMenu(menu, "Model");
+        auto *viewMenu = addMenu(menu, "View");
+        buildViewMenu(viewMenu);
         action(projectMenu, "Import Dataset", QKeySequence("Ctrl+I"), [this] {
-            const auto yaml = QFileDialog::getOpenFileName(this, "Open dataset YAML", { }, "YAML (*.yaml *.yml)");
+            const auto yaml = QFileDialog::getOpenFileName(this, tx("Open dataset YAML"), { }, tx("YAML (*.yaml *.yml)"));
             if (yaml.isEmpty())
                 return;
-            QFileDialog dialog(this, "Create project database", QFileInfo(yaml).absolutePath());
+            QFileDialog dialog(this, tx("Create project database"), QFileInfo(yaml).absolutePath());
             dialog.setAcceptMode(QFileDialog::AcceptSave);
             dialog.setFileMode(QFileDialog::AnyFile);
-            dialog.setNameFilters({ "All files (*)", "SQLite databases (*.sqlite *.sqlite3 *.db *.sql)" });
+            dialog.setNameFilters({ tx("All files (*)"), tx("SQLite databases (*.sqlite *.sqlite3 *.db *.sql)") });
             dialog.setDefaultSuffix("sqlite");
             dialog.setOption(QFileDialog::DontConfirmOverwrite);
             if (dialog.exec() == QDialog::Accepted)
@@ -566,18 +641,19 @@ public:
         });
         action(projectMenu, "Import Video && Autolabel…", { }, [this] { importVideo(); });
         addVideoAction = action(projectMenu, "Add Video to Project…", {}, [this] { importVideo(true); });
-        addVideoAction->setToolTip("Add another recording without changing existing frames or boxes");
+        tip(addVideoAction, "Add another recording without changing existing frames or boxes");
         action(projectMenu, "Open Project", QKeySequence::Open, [this] {
-            const auto path = QFileDialog::getOpenFileName(this, "Open project database", {}, "SQLite databases (*.sqlite *.sqlite3 *.db *.sql);;All files (*)");
+            const auto path = QFileDialog::getOpenFileName(this, tx("Open project database"), {},
+                                                           tx("SQLite databases (*.sqlite *.sqlite3 *.db *.sql);;All files (*)"));
             if (!path.isEmpty())
                 openProject(path);
         });
-        auto *recent = projectMenu->addMenu("Open Recent");
+        auto *recent = addMenu(projectMenu, "Open Recent");
         connect(recent, &QMenu::aboutToShow, this, [this, recent] {
             recent->clear();
             const auto paths = settings.value("recentProjects").toStringList();
             if (paths.isEmpty())
-                recent->addAction("No recent projects")->setEnabled(false);
+                recent->addAction(tx("No recent projects"))->setEnabled(false);
             for (const auto &path : paths) {
                 auto *entry = recent->addAction(QString(path).replace('&', "&&"));
                 entry->setEnabled(QFileInfo(path).isFile());
@@ -600,11 +676,11 @@ public:
             if (!request)
                 return;
             QString summary;
-            runWithProgress("Export dataset", [&](const Dataset::Progress &progress) {
+            runWithProgress(tx("Export dataset"), [&](const Dataset::Progress &progress) {
                 summary = Dataset(projectPath).exportTo(request->destination, progress, request->options);
             });
             if (!summary.isNull())
-                QMessageBox::information(this, "Export complete", summary);
+                QMessageBox::information(this, tx("Export complete"), summary);
         });
         action(modelMenu, "Autolabel Image", QKeySequence("Ctrl+L"), [this] { autolabel(Scope::Current); });
         action(modelMenu, "Autolabel All Images", {}, [this] { autolabel(Scope::All); });
@@ -615,7 +691,7 @@ public:
         approve = action(editMenu, "Approve Box", QKeySequence("Y"), [this] { review(ReviewAction::Approve); });
         reject = action(editMenu, "Reject Box", QKeySequence("N"), [this] { review(ReviewAction::Reject); });
         rejectAll = action(editMenu, "Reject all pending", {}, [this] { review(ReviewAction::RejectAllPending); });
-        rejectAll->setToolTip("Reject all pending suggestions on the current image.");
+        tip(rejectAll, "Reject all pending suggestions on the current image.");
         rejectProject = action(editMenu, "Reject all pending in project…", {}, [this] { confirmProjectRejection(); });
         selectTool = action(editMenu, "Select", {}, [this] { setTool(selectTool); });
         drawTool = action(editMenu, "Draw Box", QKeySequence("B"), [this] {
@@ -638,11 +714,11 @@ public:
                     else
                         image.boxes.removeAt(row);
                 });
-                statusBar()->showMessage(modelBox ? "Rejected model box. Undo restores it." : "Deleted box. Undo restores it.");
+                statusBar()->showMessage(modelBox ? tx("Rejected model box. Undo restores it.") : tx("Deleted box. Undo restores it."));
             }
         });
         deleteBox->setAutoRepeat(false);
-        deleteBox->setToolTip("Delete the selected box (Del)");
+        tip(deleteBox, "Delete the selected box (Del)");
         approve->setAutoRepeat(false);
         reject->setAutoRepeat(false);
         markEmpty = action(editMenu, "Mark Empty", QKeySequence("E"), [this] {
@@ -657,9 +733,9 @@ public:
                 return;
             const auto name = current()->relative;
             change([](Image &image) { image.removed = true; });
-            statusBar()->showMessage(QString("Removed %1 from the dataset. Undo restores it.").arg(name));
+            statusBar()->showMessage(tx("Removed %1 from the dataset. Undo restores it.").arg(name));
         });
-        removeImage->setToolTip("Exclude this image from the project and future exports. Undo restores it.");
+        tip(removeImage, "Exclude this image from the project and future exports. Undo restores it.");
         action(editMenu, "Label Issues", { }, [this] { resolveIssues(); });
         reviewed = action(editMenu, "Toggle reviewed", QKeySequence("R"), [this] {
             if (!current())
@@ -667,9 +743,9 @@ public:
             if (!current()->reviewed
                 && (!current()->issues.isEmpty() || queueModel.pendingImageRows().contains(row())
                     || ImageQueueModel::isUnlabeled(*current()))) {
-                QMessageBox::information(this, "Review image",
-                                         "Resolve pending boxes and label issues first. "
-                                         "Draw any missing objects or press E to confirm an empty image.");
+                QMessageBox::information(this, tx("Review image"),
+                                         tx("Resolve pending boxes and label issues first. "
+                                            "Draw any missing objects or press E to confirm an empty image."));
                 return;
             }
             change([](Image &image) { image.reviewed = !image.reviewed; });
@@ -678,7 +754,7 @@ public:
         reviewed->setCheckable(true);
         connect(reviewed, &QAction::triggered, this, [this] { reviewed->setChecked(current() && current()->reviewed); });
         undoAction = action(editMenu, "Undo", QKeySequence::Undo, [this] { restore(undo, redo); });
-        undoAction->setToolTip("Undo the last edit (Ctrl+Z)");
+        tip(undoAction, "Undo the last edit (Ctrl+Z)");
         redoAction = action(editMenu, "Redo", QKeySequence::Redo, [this] { restore(redo, undo); });
         action(editMenu, "Previous Image", QKeySequence("A"), [this] { stepImage(-1); });
         action(editMenu, "Next Image", QKeySequence("D"), [this] { stepImage(1); });
@@ -771,6 +847,7 @@ public:
         }
         undo.clear();
         redo.clear();
+        hiddenClasses.clear();
         populateClasses(classes);
         queueModel.collapsed.clear();
         for (const auto &id : saved.value("collapsedVideos").toStringList())
@@ -789,7 +866,7 @@ public:
             restoreScroll();
 
         setWindowTitle(QFileInfo(path).fileName() + " — BoundingFox");
-        projectName->setText(QFileInfo(path).fileName());
+        projectName->setPath(projectPath, tx("No project open"));
         modelMapping.clear();
         mappingDigest.clear();
         auto paths = settings.value("recentProjects").toStringList();
@@ -829,18 +906,25 @@ protected:
         QMainWindow::closeEvent(event);
     }
 
+    void changeEvent(QEvent *event) override
+    {
+        QMainWindow::changeEvent(event);
+        if (event->type() == QEvent::LanguageChange)
+            retranslate();
+    }
+
 private:
     void updateVideoFilter(int selected)
     {
         const QSignalBlocker block(&videoFilter);
         videoFilter.clear();
-        videoFilter.addItem("All videos", -1);
+        videoFilter.addItem(tx("All videos"), -1);
         queueModel.groupNames.clear();
         const auto sources = dataset->videos();
         if (!sources.isEmpty()
             && std::any_of(images.cbegin(), images.cend(), [](const Image &image) { return image.videoId == 0; })) {
-            queueModel.groupNames.insert(0, "Other images");
-            videoFilter.addItem("Other images", 0);
+            queueModel.groupNames.insert(0, tx("Other images"));
+            videoFilter.addItem(tx("Other images"), 0);
         }
         for (auto it = sources.cbegin(); it != sources.cend(); ++it) {
             const auto label = QString("%1 · %2").arg(it.key()).arg(QFileInfo(it.value().path).fileName());
@@ -925,7 +1009,7 @@ private:
         if (current()) {
             const QString name = selected < 0 ? QString() :
                 category.itemText(category.findData(current()->boxes[selected].category));
-            canvas.showBoxes(current()->boxes, selected, name);
+            canvas.showBoxes(current()->boxes, selected, name, classColors, hiddenClasses);
         }
     }
 
@@ -933,20 +1017,20 @@ private:
     {
         const QString path = QDir::toNativeSeparators(checkpoint);
         if (path.isEmpty()) {
-            chooseModelAction->setIconText("No autolabel model selected");
-            chooseModelAction->setToolTip("Choose a local .pt model for autolabeling");
+            chooseModelAction->setIconText(tx("No autolabel model selected"));
+            chooseModelAction->setToolTip(tx("Choose a local .pt model for autolabeling"));
             return;
         }
         const auto shortPath = fontMetrics().elidedText(path, Qt::ElideLeft, 320);
-        const auto prefix = QFileInfo(checkpoint).isFile() ? QString("Autolabel model") : QString("Missing autolabel model");
+        const auto prefix = QFileInfo(checkpoint).isFile() ? tx("Autolabel model") : tx("Missing autolabel model");
         chooseModelAction->setIconText(prefix + " · " + QString(shortPath).replace('&', "&&"));
-        chooseModelAction->setToolTip(path + "\nClick to choose another .pt model");
+        chooseModelAction->setToolTip(path + "\n" + tx("Click to choose another .pt model"));
     }
 
     bool chooseModel()
     {
-        const auto chosen = QFileDialog::getOpenFileName(this, "Choose local YOLO checkpoint",
-            settings.value("checkpoint").toString(), "YOLO checkpoint (*.pt)");
+        const auto chosen = QFileDialog::getOpenFileName(this, tx("Choose local YOLO checkpoint"),
+            settings.value("checkpoint").toString(), tx("YOLO checkpoint (*.pt)"));
         if (chosen.isEmpty())
             return false;
         const auto trainingPython = QDir::home().filePath("src/pt_install/pytorch_env/bin/python");
@@ -957,8 +1041,8 @@ private:
             fallback = executable;
 #endif
         bool ok = false;
-        const auto interpreter = QInputDialog::getText(this, "Python environment",
-            "Python executable with Ultralytics, PyTorch and OpenCV", QLineEdit::Normal,
+        const auto interpreter = QInputDialog::getText(this, tx("Python environment"),
+            tx("Python executable with Ultralytics, PyTorch and OpenCV"), QLineEdit::Normal,
             settings.value("python", fallback).toString(), &ok).trimmed();
         if (!ok || interpreter.isEmpty())
             return false;
@@ -983,14 +1067,14 @@ private:
         const auto key = confidenceKey();
         QInputDialog dialog(this);
         dialog.setWindowTitle(title);
-        dialog.setLabelText(QString("Run %1 on %2.\n\nMinimum detection confidence (0–1)")
+        dialog.setLabelText(tx("Run %1 on %2.\n\nMinimum detection confidence (0–1)")
                                 .arg(model.fileName(), scope));
         dialog.setInputMode(QInputDialog::DoubleInput);
         dialog.setDoubleDecimals(2);
         dialog.setDoubleRange(0.0, 1.0);
         dialog.setDoubleStep(0.05);
         dialog.setDoubleValue(settings.value(key, 0.25).toDouble());
-        dialog.setOkButtonText("Run");
+        dialog.setOkButtonText(tx("Run"));
         if (dialog.exec() != QDialog::Accepted)
             return std::nullopt;
         const double confidence = dialog.doubleValue();
@@ -1022,14 +1106,14 @@ private:
         }
         if (batch.snapshot.isEmpty() && scope != Scope::Map)
             return;
-        const QString title = scope == Scope::Resume ? "Resume autolabeling"
-            : scope == Scope::Map                    ? "Edit class mapping"
-                                                     : "Autolabel";
+        const QString title = scope == Scope::Resume ? tx("Resume autolabeling")
+            : scope == Scope::Map                    ? tx("Edit class mapping")
+                                                     : tx("Autolabel");
         const auto confidence = scope == Scope::Map
             ? std::optional<double>(0.25)
             : chooseConfidence(title,
-                               scope == Scope::Resume ? "unfinished images with these settings"
-                                                      : QString("%1 images").arg(batch.snapshot.size()));
+                               scope == Scope::Resume ? tx("unfinished images with these settings")
+                                                      : tx("%1 images").arg(batch.snapshot.size()));
         if (!confidence)
             return;
         QString failure;
@@ -1082,7 +1166,7 @@ private:
         }
         refreshQueue(row(), first >= 0 ? first : boxList.currentRow());
         const auto summary
-            = QString("Processed %1 of %2 images. Saved %3 pending suggestions. Errors %4. Already complete %5.")
+            = tx("Processed %1 of %2 images. Saved %3 pending suggestions. Errors %4. Already complete %5.")
                   .arg(batch.processed)
                   .arg(batch.snapshot.size())
                   .arg(batch.added)
@@ -1095,10 +1179,35 @@ private:
 
     void populateClasses(const QMap<int, QString> &names, const QMap<int, int> &merges = {})
     {
+        classColors = dataset ? dataset->classColors() : QMap<int, QColor>();
         category.clear();
         for (auto it = names.cbegin(); it != names.cend(); ++it)
-            category.addItem(it.value(), it.key());
+            category.addItem(colorSwatch(classColors.value(it.key(), defaultClassColor(it.key()))), it.value(), it.key());
         quickClasses->reload(positionKey, merges);
+        QSet<int> hidden;
+        for (const int id : hiddenClasses)
+            if (names.contains(merges.value(id, id)))
+                hidden.insert(merges.value(id, id));
+        hiddenClasses = hidden;
+        const QSignalBlocker block(&labelList);
+        labelList.clear();
+        for (auto it = names.cbegin(); it != names.cend(); ++it) {
+            auto *item = new QListWidgetItem(QIcon(colorSwatch(classColors.value(it.key()))), it.value(), &labelList);
+            item->setData(Qt::UserRole, it.key());
+            item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            item->setCheckState(hiddenClasses.contains(it.key()) ? Qt::Unchecked : Qt::Checked);
+        }
+    }
+
+    void setClassesVisible(const QSet<int> &hidden)
+    {
+        hiddenClasses = hidden;
+        const QSignalBlocker block(&labelList);
+        for (int i = 0; i < labelList.count(); ++i) {
+            auto *item = labelList.item(i);
+            item->setCheckState(hidden.contains(item->data(Qt::UserRole).toInt()) ? Qt::Unchecked : Qt::Checked);
+        }
+        refresh(boxList.currentRow());
     }
 
     void editClasses(bool quickAdd)
@@ -1109,10 +1218,12 @@ private:
         for (int i = 0; i < category.count(); ++i)
             original.insert(category.itemData(i).toInt(), category.itemText(i));
         const int active = category.currentData().toInt();
-        const auto edits = editProjectClasses(this, original, dataset->nextClassId(), images, active, quickAdd);
+        const auto edits
+            = editProjectClasses(this, original, classColors, dataset->nextClassId(), images, active, quickAdd);
         if (!edits)
             return;
         dataset->updateClasses(original, edits->names, edits->merges);
+        dataset->setClassColors(edits->colors);
         const bool removed = std::any_of(original.keyBegin(), original.keyEnd(),
                                          [&](int id) { return !edits->names.contains(id); });
         const int selected = boxList.currentRow();
@@ -1152,11 +1263,11 @@ private:
             category.setCurrentIndex(category.findData(edits->draw));
             setTool(drawTool);
             canvas.setFocus();
-            statusBar()->showMessage(QString("Draw with %1 · Press B to return to selection").arg(category.currentText()));
+            statusBar()->showMessage(tx("Draw with %1 · Press B to return to selection").arg(category.currentText()));
         } else {
             if (canvas.drawing || boxList.currentRow() < 0)
                 category.setCurrentIndex(qMax(0, category.findData(edits->merges.value(active, active))));
-            statusBar()->showMessage("Project classes updated.");
+            statusBar()->showMessage(tx("Project classes updated."));
         }
     }
 
@@ -1226,7 +1337,7 @@ private:
             return true;
         auto *parent = QApplication::activeModalWidget();
         QDialog dialog(parent ? parent : this);
-        dialog.setWindowTitle("Map model classes to dataset classes");
+        dialog.setWindowTitle(tx("Map model classes to dataset classes"));
         auto *layout = new QVBoxLayout(&dialog);
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
@@ -1245,12 +1356,12 @@ private:
             rowLayout->setContentsMargins(0, 0, 0, 0);
             auto *pick = new QComboBox;
             auto *nameEdit = new QLineEdit;
-            nameEdit->setPlaceholderText("New class name");
+            nameEdit->setPlaceholderText(tx("New class name"));
             nameEdit->hide();
-            pick->addItem("Skip this class", -1);
+            pick->addItem(tx("Skip this class"), -1);
             for (int index = 0; index < category.count(); ++index) {
                 const auto name = category.itemText(index);
-                pick->addItem(name, category.itemData(index));
+                pick->addItem(category.itemIcon(index), name, category.itemData(index));
                 if (name.compare(entry.value(), Qt::CaseInsensitive) == 0)
                     pick->setCurrentIndex(pick->count() - 1);
             }
@@ -1258,8 +1369,8 @@ private:
                 pick->setCurrentIndex(pick->findData(modelMapping.value(entry.key())));
             if (!existingOnly) {
                 if (!entry.value().trimmed().isEmpty())
-                    pick->addItem(QString("Copy model class: %1").arg(entry.value()), copyClass);
-                pick->addItem("Create new class…", createClass);
+                    pick->addItem(tx("Copy model class: %1").arg(entry.value()), copyClass);
+                pick->addItem(tx("Create new class…"), createClass);
             }
             connect(pick, QOverload<int>::of(&QComboBox::currentIndexChanged), nameEdit, [=] {
                 const bool custom = pick->currentData().toInt() == createClass;
@@ -1278,7 +1389,7 @@ private:
         connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
             for (const auto &choice : picks) {
                 if (choice.target->currentData().toInt() == createClass && choice.name->text().trimmed().isEmpty()) {
-                    QMessageBox::information(&dialog, "New class name", "Enter a name for the new class.");
+                    QMessageBox::information(&dialog, tx("New class name"), tx("Enter a name for the new class."));
                     choice.name->setFocus();
                     return;
                 }
@@ -1304,14 +1415,11 @@ private:
         }
         const auto classIds = dataset->ensureClasses(requestedNames);
         if (!classIds.isEmpty()) {
-            const auto classes = dataset->classes();
-            for (int index = 0; index < classIds.size(); ++index) {
-                const int id = classIds[index];
-                if (category.findData(id) < 0)
-                    category.addItem(classes.value(id), id);
-                selectedMapping.insert(modelIds[index], id);
-            }
-            quickClasses->reload(positionKey);
+            for (int index = 0; index < classIds.size(); ++index)
+                selectedMapping.insert(modelIds[index], classIds[index]);
+            const int active = category.currentData().toInt();
+            populateClasses(dataset->classes());
+            category.setCurrentIndex(qMax(0, category.findData(active)));
         }
         for (auto entry = selectedMapping.cbegin(); entry != selectedMapping.cend(); ++entry)
             modelMapping.insert(entry.key(), entry.value());
@@ -1337,10 +1445,10 @@ private:
         }
         if (!labelCount)
             return;
-        QMessageBox confirm(QMessageBox::Question, "Reject pending labels",
-                            "Reject all pending labels in this project?", QMessageBox::Cancel, this);
-        confirm.setInformativeText(QString("Pending labels: %L1\nAffected images: %L2").arg(labelCount).arg(batch.size()));
-        auto *rejectButton = confirm.addButton("Reject all", QMessageBox::DestructiveRole);
+        QMessageBox confirm(QMessageBox::Question, tx("Reject pending labels"),
+                            tx("Reject all pending labels in this project?"), QMessageBox::Cancel, this);
+        confirm.setInformativeText(tx("Pending labels: %L1\nAffected images: %L2").arg(labelCount).arg(batch.size()));
+        auto *rejectButton = confirm.addButton(tx("Reject all"), QMessageBox::DestructiveRole);
         confirm.setDefaultButton(QMessageBox::Cancel);
         confirm.setEscapeButton(QMessageBox::Cancel);
         confirm.exec();
@@ -1352,13 +1460,13 @@ private:
         undo.append({BulkReview{batch, false}, previous});
         redo.clear();
         refreshQueue(previous.imageRow, previous.selectedBox);
-        statusBar()->showMessage(QString("Rejected %L1 pending labels across %L2 images.").arg(labelCount).arg(batch.size()));
+        statusBar()->showMessage(tx("Rejected %L1 pending labels across %L2 images.").arg(labelCount).arg(batch.size()));
     }
 
     bool applyBulkReview(const Dataset::ReviewBatch &batch, bool rejected)
     {
         bool committed = false;
-        runWithProgress(rejected ? "Reject pending labels" : "Restore pending labels",
+        runWithProgress(rejected ? tx("Reject pending labels") : tx("Restore pending labels"),
                         [&](const Dataset::Progress &progress) {
             committed = Dataset(projectPath).setSuggestionsRejected(batch, rejected, progress);
         });
@@ -1421,16 +1529,15 @@ private:
         if (!dataset)
             return;
         DuplicateReport result;
-        runWithProgress("Find duplicate images",
+        runWithProgress(tx("Find duplicate images"),
                         [&](const Dataset::Progress &progress) { result = findDuplicates(images, progress); });
         queueModel.duplicateIds = result.ids;
         if (!result.ids.isEmpty())
             queueFilter.setCurrentIndex(ImageQueueModel::Duplicates);
         refreshQueue(row());
         QMessageBox::information(
-            this, "Duplicate review",
-            QString(
-                "%1 exact copies · %2 possible near duplicates\nReview the matching images before excluding any.\n\n%3")
+            this, tx("Duplicate review"),
+            tx("%1 exact copies · %2 possible near duplicates\nReview the matching images before excluding any.\n\n%3")
                 .arg(result.exact)
                 .arg(result.similar)
                 .arg(result.examples.join('\n')));
@@ -1441,21 +1548,21 @@ private:
         if (!dataset)
             return;
         const auto folder
-            = QFileDialog::getExistingDirectory(this, "New root containing the images folder", dataset->root());
+            = QFileDialog::getExistingDirectory(this, tx("New root containing the images folder"), dataset->root());
         if (folder.isEmpty())
             return;
         const bool legacy
             = std::any_of(images.cbegin(), images.cend(), [](const Image &image) { return image.digest.isEmpty(); });
         if (legacy
             && QMessageBox::question(
-                   this, "Legacy project",
-                   "Some source files were missing during upgrade. Their original contents cannot be verified. "
-                   "Use the selected files as the baseline for those images?",
+                   this, tx("Legacy project"),
+                   tx("Some source files were missing during upgrade. Their original contents cannot be verified. "
+                      "Use the selected files as the baseline for those images?"),
                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
                 != QMessageBox::Yes)
             return;
         bool linked = false;
-        runWithProgress("Relink images", [&](const Dataset::Progress &progress) {
+        runWithProgress(tx("Relink images"), [&](const Dataset::Progress &progress) {
             linked = Dataset(projectPath).relocate(folder, progress, legacy);
         });
         if (linked)
@@ -1474,10 +1581,10 @@ private:
                 names.append(images[i].relative);
             }
         if (names.isEmpty()) {
-            QMessageBox::information(this, "Removed images", "No images have been removed.");
+            QMessageBox::information(this, tx("Removed images"), tx("No images have been removed."));
             return;
         }
-        const auto name = QInputDialog::getItem(this, "Restore removed image", "Image", names, 0, false);
+        const auto name = QInputDialog::getItem(this, tx("Restore removed image"), tx("Image"), names, 0, false);
         if (name.isEmpty())
             return;
         const int index = rows.at(names.indexOf(name));
@@ -1496,36 +1603,39 @@ private:
     void resolveIssues()
     {
         if (!current() || current()->issues.isEmpty()) {
-            QMessageBox::information(this, "Label issues", "No unresolved label issues on this image.");
+            QMessageBox::information(this, tx("Label issues"), tx("No unresolved label issues on this image."));
             return;
         }
         const auto issue
-            = QInputDialog::getItem(this, "Label issues", "Select an invalid row", current()->issues, 0, false);
+            = QInputDialog::getItem(this, tx("Label issues"), tx("Select an invalid row"), current()->issues, 0, false);
         if (issue.isEmpty())
             return;
-        QMessageBox box(QMessageBox::Question, "Resolve invalid row", issue, QMessageBox::Cancel, this);
-        auto *draw = box.addButton("Replace by drawing", QMessageBox::AcceptRole);
-        auto *discard = box.addButton("Discard row", QMessageBox::DestructiveRole);
+        QMessageBox box(QMessageBox::Question, tx("Resolve invalid row"), issue, QMessageBox::Cancel, this);
+        auto *draw = box.addButton(tx("Replace by drawing"), QMessageBox::AcceptRole);
+        auto *discard = box.addButton(tx("Discard row"), QMessageBox::DestructiveRole);
         box.exec();
         if (box.clickedButton() == discard)
             change([&](Image &image) { image.issues.removeOne(issue); });
         else if (box.clickedButton() == draw) {
             replacement = issue;
             setTool(drawTool);
-            statusBar()->showMessage("Draw the replacement box. Changing images cancels the replacement.");
+            statusBar()->showMessage(tx("Draw the replacement box. Changing images cancels the replacement."));
         }
     }
 
     void nearbyFrames()
     {
         if (!current() || current()->frame < 0 || !current()->videoId) {
-            QMessageBox::information(this, "Nearby frames", "Select a frame in a video project with a linked source.");
+            QMessageBox::information(this, tx("Nearby frames"), tx("Select a frame in a video project with a linked source."));
             return;
         }
         const int videoId = current()->videoId;
         QString source = dataset->videoSource(videoId);
-        if (!QFileInfo(source).isFile())
-            source = QFileDialog::getOpenFileName(this, "Locate original video");
+        if (!QFileInfo(source).isFile()) {
+            source = QFileDialog::getOpenFileName(this, tx("Locate original video"), lastVideoFolder());
+            if (!source.isEmpty())
+                rememberVideoFolder(source);
+        }
         if (source.isEmpty() || (python.isEmpty() && !chooseModel()))
             return;
         QTemporaryDir job;
@@ -1534,7 +1644,7 @@ private:
         const auto digest = dataset->videoHash(videoId);
         const int center = current()->frame;
         QJsonObject result;
-        runWithProgress("Read neighboring frames", [&](const Dataset::Progress &progress) {
+        runWithProgress(tx("Read neighboring frames"), [&](const Dataset::Progress &progress) {
             result = runFrameTool(python, job.path(), source,
                                   { "--frame", QString::number(center), "--digest", digest }, progress);
         });
@@ -1559,11 +1669,29 @@ private:
         const auto added
             = std::find_if(loaded.cbegin(), loaded.cend(), [&](const Image &image) { return image.id == id; });
         if (added == loaded.cend())
-            throw std::runtime_error("Cannot load added frame. Reopen this project.");
+            throw std::runtime_error(tx("Cannot load added frame. Reopen this project.").toStdString());
         images.append(*added);
         queueFilter.setCurrentIndex(ImageQueueModel::All);
         refreshQueue(images.size() - 1);
-        statusBar()->showMessage("Frame added for manual review or autolabeling.");
+        statusBar()->showMessage(tx("Frame added for manual review or autolabeling."));
+    }
+
+    QString lastVideoFolder() const
+    {
+        // Climb to the nearest folder that still exists, e.g. after a USB drive or share is renamed.
+        QString folder = settings.value("video/lastFolder").toString();
+        while (!folder.isEmpty() && !QFileInfo(folder).isDir()) {
+            const auto parent = QFileInfo(folder).absolutePath();
+            if (parent == folder)
+                return {};
+            folder = parent;
+        }
+        return folder;
+    }
+
+    void rememberVideoFolder(const QString &file)
+    {
+        settings.setValue("video/lastFolder", QFileInfo(file).absolutePath());
     }
 
     void importVideo(bool append = false)
@@ -1571,13 +1699,17 @@ private:
         if (append && !dataset)
             return;
         const auto source = QFileDialog::getOpenFileName(
-            this, "Open video", { }, "Videos (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.mts *.ts);;All files (*)");
-        if (source.isEmpty() || (!append && (!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
+            this, tx("Open video"), lastVideoFolder(),
+            tx("Videos (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.mts *.ts);;All files (*)"));
+        if (source.isEmpty())
+            return;
+        rememberVideoFolder(source);
+        if (!append && (!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel())
             return;
         if (python.isEmpty()) {
             bool ok = false;
             const auto interpreter
-                = QInputDialog::getText(this, "Video environment", "Python executable with OpenCV and NumPy",
+                = QInputDialog::getText(this, tx("Video environment"), tx("Python executable with OpenCV and NumPy"),
                                         QLineEdit::Normal, QStandardPaths::findExecutable("python"), &ok)
                       .trimmed();
             if (!ok || interpreter.isEmpty())
@@ -1586,62 +1718,62 @@ private:
             settings.setValue("python", python);
         }
 
-        const QString operation = append ? "Add video to project" : "Import video and autolabel";
+        const QString operation = append ? tx("Add video to project") : tx("Import video and autolabel");
         QDialog dialog(this);
         dialog.setWindowTitle(operation);
         auto *form = new QFormLayout(&dialog);
         const QFileInfo file(source);
-        form->addRow("Video", new QLabel(file.fileName()));
+        form->addRow(tx("Video"), new QLabel(file.fileName()));
         QLineEdit *destination = nullptr;
         QCheckBox *annotate = nullptr;
         if (append) {
             auto *target = new QLabel(QDir::toNativeSeparators(projectPath));
             target->setWordWrap(true);
-            form->addRow("Open project", target);
-            annotate = new QCheckBox("Autolabel only the new frames");
+            form->addRow(tx("Open project"), target);
+            annotate = new QCheckBox(tx("Autolabel only the new frames"));
             annotate->setObjectName("autolabelNewFrames");
             annotate->setChecked(QFileInfo(checkpoint).isFile());
             form->addRow(annotate);
         } else {
             destination = new QLineEdit(file.dir().filePath(file.completeBaseName() + "-frames"));
-            auto *browse = new QPushButton("Browse…");
+            auto *browse = new QPushButton(tx("Browse…"));
             auto *path = new QHBoxLayout;
             path->addWidget(destination);
             path->addWidget(browse);
-            form->addRow("New project folder", path);
+            form->addRow(tx("New project folder"), path);
             connect(browse, &QPushButton::clicked, &dialog, [&] {
-                const auto directory = QFileDialog::getExistingDirectory(&dialog, "Choose parent folder",
+                const auto directory = QFileDialog::getExistingDirectory(&dialog, tx("Choose parent folder"),
                                                                          QFileInfo(destination->text()).absolutePath());
                 if (!directory.isEmpty())
                     destination->setText(QDir(directory).filePath(QFileInfo(destination->text()).fileName()));
             });
         }
         auto *model
-            = new QLabel(QFileInfo(checkpoint).isFile() ? QFileInfo(checkpoint).fileName() : "Select on import");
+            = new QLabel(QFileInfo(checkpoint).isFile() ? QFileInfo(checkpoint).fileName() : tx("Select on import"));
         model->setToolTip(checkpoint);
-        form->addRow("Model", model);
+        form->addRow(tx("Model"), model);
         const int step = settings.value("video/step", 30).toInt();
         auto *sampling = new QComboBox;
-        sampling->addItem("Scene and local changes + regular samples", -1);
-        sampling->addItem("Scene and local changes only", 0);
-        sampling->addItem("Every frame", 1);
+        sampling->addItem(tx("Scene and local changes + regular samples"), -1);
+        sampling->addItem(tx("Scene and local changes only"), 0);
+        sampling->addItem(tx("Every frame"), 1);
         sampling->setCurrentIndex(sampling->findData(step > 1 ? -1 : step));
-        form->addRow("Keep", sampling);
+        form->addRow(tx("Keep"), sampling);
         auto *interval = new QSpinBox;
         interval->setRange(2, 100000);
-        interval->setSuffix(" frames");
+        interval->setSuffix(tx(" frames"));
         interval->setValue(step > 1 ? step : 30);
-        form->addRow("Sample interval", interval);
+        form->addRow(tx("Sample interval"), interval);
         auto *threshold = new QSpinBox;
         threshold->setRange(1, 100);
         threshold->setSuffix("%");
         threshold->setValue(settings.value("video/threshold", 20).toInt());
-        form->addRow("Scene change threshold", threshold);
+        form->addRow(tx("Scene change threshold"), threshold);
         auto *confidence = new QDoubleSpinBox;
         confidence->setRange(0, 1);
         confidence->setSingleStep(0.05);
         confidence->setValue(settings.value(confidenceKey(), 0.25).toDouble());
-        form->addRow("Minimum confidence", confidence);
+        form->addRow(tx("Minimum confidence"), confidence);
         auto *help = new QLabel;
         help->setWordWrap(true);
         form->addRow(help);
@@ -1652,22 +1784,23 @@ private:
             confidence->setEnabled(autoLabel);
             interval->setEnabled(sampling->currentData().toInt() == -1);
             help->setText(
-                (all ? QString("Save every decoded frame. This can take a lot of disk space. "
-                               "The threshold only affects scene numbering.")
-                     : QString("Save each detected scene’s endpoints and local changes between samples. "
-                               "Lower the threshold for smaller changes. Brief events can still be missed. "
-                               "Choose Every frame for full coverage."))
-                + (append ? "\n\nThis adds a separate video group. Existing annotations and classes are preserved."
-                          : "\n\nThe project uses all model classes. Frames without detections stay available for "
-                            "manual labeling."));
+                (all ? tx("Save every decoded frame. This can take a lot of disk space. "
+                          "The threshold only affects scene numbering.")
+                     : tx("Save each detected scene’s endpoints and local changes between samples. "
+                          "Lower the threshold for smaller changes. Brief events can still be missed. "
+                          "Choose Every frame for full coverage."))
+                + "\n\n"
+                + (append ? tx("This adds a separate video group. Existing annotations and classes are preserved.")
+                          : tx("The project uses all model classes. Frames without detections stay available for "
+                               "manual labeling.")));
         };
         if (annotate)
             connect(annotate, &QCheckBox::toggled, &dialog, explain);
         connect(sampling, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, explain);
         explain();
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        buttons->button(QDialogButtonBox::Ok)->setText(append ? "Add video" : "Import and autolabel");
-        auto *preview = buttons->addButton("Preview…", QDialogButtonBox::ActionRole);
+        buttons->button(QDialogButtonBox::Ok)->setText(append ? tx("Add video") : tx("Import and autolabel"));
+        auto *preview = buttons->addButton(tx("Preview…"), QDialogButtonBox::ActionRole);
         connect(preview, &QPushButton::clicked, &dialog, [&] {
             guarded([&] {
                 QTemporaryDir job;
@@ -1677,7 +1810,7 @@ private:
                 const QStringList args { "--step", QString::number(mode < 0 ? interval->value() : mode), "--threshold",
                                          QString::number(threshold->value()) };
                 QJsonObject result;
-                runWithProgress("Preview video", [&](const Dataset::Progress &progress) {
+                runWithProgress(tx("Preview video"), [&](const Dataset::Progress &progress) {
                     result = runFrameTool(python, job.path(), source, args, progress);
                 });
                 if (!result.isEmpty())
@@ -1693,8 +1826,8 @@ private:
             }
             const QFileInfo target(destination->text().trimmed());
             if (target.fileName().isEmpty() || target.exists() || target.isSymLink() || !target.dir().exists()) {
-                QMessageBox::information(&dialog, "New project folder",
-                                         "Enter a new folder name inside an existing directory.");
+                QMessageBox::information(&dialog, tx("New project folder"),
+                                         tx("Enter a new folder name inside an existing directory."));
                 destination->setFocus();
                 return;
             }
@@ -1756,25 +1889,25 @@ private:
             std::rethrow_exception(failure);
         if (!count)
             return;
-        const auto title = autolabelNew && batch.processed != count ? "Autolabeling stopped"
-            : append                                                ? "Video added"
-                                                                    : "Video project";
-        auto summary = QString("Saved %1 of %2 decoded frames from %3 detected scenes.\n")
+        const auto title = autolabelNew && batch.processed != count ? tx("Autolabeling stopped")
+            : append                                                ? tx("Video added")
+                                                                    : tx("Video project");
+        auto summary = tx("Saved %1 of %2 decoded frames from %3 detected scenes.").append('\n')
                            .arg(count)
                            .arg(batch.decoded)
                            .arg(batch.scenes);
         if (autolabelNew)
-            summary += QString("Analyzed %1 frames. Skipped %2. Saved %3 pending suggestions.\n")
+            summary += tx("Analyzed %1 frames. Skipped %2. Saved %3 pending suggestions.").append('\n')
                            .arg(batch.processed - batch.skipped)
                            .arg(batch.skipped)
                            .arg(batch.added);
-        summary += QString("Use the Unlabeled filter to review %1 frames without boxes.\n\n%2")
+        summary += tx("Use the Unlabeled filter to review %1 frames without boxes.").append("\n\n%2")
                        .arg(manual)
                        .arg(batch.projectPath);
         if (batch.reported > batch.decoded)
             QMessageBox::warning(this, title,
-                                 QString("The video reports %1 frames. Decoding may have "
-                                         "stopped early. Check the last saved frame.\n\n")
+                                 tx("The video reports %1 frames. Decoding may have "
+                                    "stopped early. Check the last saved frame.").append("\n\n")
                                          .arg(batch.reported)
                                      + summary);
         else
@@ -1783,22 +1916,22 @@ private:
 
     void importDataset(const QString &yaml, const QString &path)
     {
-        const QStringList conventions { "As displayed by the training loader (apply EXIF)",
-                                        "Stored pixels (legacy BoundingFox coordinates)" };
-        const auto choice = QInputDialog::getItem(this, "Image orientation",
-                                                  "For photos with EXIF rotation, which orientation do the labels use?",
+        const QStringList conventions { tx("As displayed by the training loader (apply EXIF)"),
+                                        tx("Stored pixels (legacy BoundingFox coordinates)") };
+        const auto choice = QInputDialog::getItem(this, tx("Image orientation"),
+                                                  tx("For photos with EXIF rotation, which orientation do the labels use?"),
                                                   conventions, 0, false);
         if (choice.isEmpty())
             return;
         bool imported = false;
-        runWithProgress("Import dataset", [&](const Dataset::Progress &progress) {
+        runWithProgress(tx("Import dataset"), [&](const Dataset::Progress &progress) {
             imported = Dataset::create(path, yaml, progress, choice == conventions.first());
         });
         if (imported) {
             openProject(path);
             const auto notes = dataset->notices();
             if (!notes.isEmpty())
-                QMessageBox::information(this,"Import notes",QString("%1 notices. See Dataset overview for the full list.\n\n%2")
+                QMessageBox::information(this, tx("Import notes"), tx("%1 notices. See Dataset overview for the full list.").append("\n\n%2")
                                          .arg(notes.size()).arg(notes.mid(0,5).join('\n')));
         }
     }
@@ -1806,7 +1939,7 @@ private:
     void runWithProgress(const QString &title,
                          const std::function<void(const Dataset::Progress &)> &operation)
     {
-        QProgressDialog dialog("Preparing…", "Cancel", 0, 0, this);
+        QProgressDialog dialog(tx("Preparing…"), tx("Cancel"), 0, 0, this);
         dialog.setWindowTitle(title);
         dialog.setWindowModality(Qt::WindowModal);
         dialog.setMinimumDuration(0);
@@ -1820,7 +1953,7 @@ private:
                 update.start();
                 operation([&](int count, const QString &stage) {
                     if (count >= 0 && update.elapsed() >= 150) {
-                        const auto message = QString("%1… %2 images processed").arg(stage).arg(count);
+                        const auto message = tx("%1… %2 images processed").arg(txDynamic(stage)).arg(count);
                         QMetaObject::invokeMethod(&dialog, [&dialog, message] {
                             if (!dialog.wasCanceled())
                                 dialog.setLabelText(message);
@@ -1860,9 +1993,113 @@ private:
         }
     }
 
-    QAction *action(QMenu *group, const QString &label, const QKeySequence &key, std::function<void()> callback)
+    // Run a text setter now and again whenever the interface language changes.
+    void translated(std::function<void()> apply)
     {
-        auto *item = group->addAction(label);
+        apply();
+        translators.push_back(std::move(apply));
+    }
+
+    template <typename Target> void tip(Target *target, const char *text)
+    {
+        translated([target, text] { target->setToolTip(tx(text)); });
+    }
+
+    template <typename Parent> QMenu *addMenu(Parent *parent, const char *title)
+    {
+        auto *created = parent->addMenu(QString());
+        translated([created, title] { created->setTitle(tx(title)); });
+        return created;
+    }
+
+    void retranslate()
+    {
+        for (const auto &apply : translators)
+            apply();
+        updateModelIndicator();
+        projectName->setPath(dataset ? projectPath : QString(), tx("No project open"));
+        if (dataset) {
+            const QSignalBlocker block(&videoFilter);
+            updateVideoFilter(queueModel.selectedVideo);
+        }
+        queue.viewport()->update();
+        refresh(boxList.currentRow());
+    }
+
+    void applyTheme(const QString &choice, bool repaint = true)
+    {
+        // Applying a theme can itself report a color scheme change.
+        if (applyingTheme)
+            return;
+        applyingTheme = true;
+        Theme::apply(choice);
+        setStyleSheet(Theme::workbenchStyleSheet());
+        for (auto *option : themeActions->actions())
+            option->setChecked(option->data().toString() == Theme::preference());
+        applyingTheme = false;
+        if (!repaint)
+            return;
+        queue.viewport()->update();
+        refresh(boxList.currentRow());
+    }
+
+    void buildViewMenu(QMenu *view)
+    {
+        auto *theme = addMenu(view, "Theme");
+        themeActions = new QActionGroup(this);
+        using Choice = std::pair<const char *, const char *>;
+        for (const auto &[value, label] : std::array<Choice, 3> { { { "system", TX_NOOP("System") }, { "light", TX_NOOP("Light") }, { "dark", TX_NOOP("Dark") } } }) {
+            auto *option = theme->addAction(QString());
+            const char *text = label;
+            translated([option, text] { option->setText(tx(text)); });
+            option->setCheckable(true);
+            option->setData(QString(value));
+            themeActions->addAction(option);
+            connect(option, &QAction::triggered, this, [this, option] { applyTheme(option->data().toString()); });
+        }
+        auto *language = addMenu(view, "Language");
+        auto *languages = new QActionGroup(this);
+        for (const auto &[value, label] : std::array<Choice, 3> { { { "system", "" }, { "en", "English" }, { "uk", "Українська" } } }) {
+            auto *option = language->addAction(QString::fromUtf8(label));
+            if (!*label)
+                translated([option] { option->setText(tx("System")); });
+            option->setCheckable(true);
+            option->setChecked(Language::preference() == value);
+            option->setData(QString(value));
+            languages->addAction(option);
+            connect(option, &QAction::triggered, this, [option] { Language::apply(option->data().toString()); });
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
+            if (Theme::preference() == "system")
+                applyTheme("system");
+        });
+#endif
+    }
+
+    void updateLabelCounts()
+    {
+        QMap<int, int> counts;
+        if (current())
+            for (const auto &box : current()->boxes)
+                if (box.origin != "rejected")
+                    ++counts[box.category];
+        const QSignalBlocker block(&labelList);
+        for (int i = 0; i < labelList.count(); ++i) {
+            auto *item = labelList.item(i);
+            const int id = item->data(Qt::UserRole).toInt();
+            const auto name = category.itemText(category.findData(id));
+            item->setText(counts.value(id) ? QString("%1  (%2)").arg(name).arg(counts.value(id)) : name);
+            item->setToolTip(tx("ID %1 · %2 boxes on this image. Clear the check box to hide them.")
+                                 .arg(id)
+                                 .arg(counts.value(id)));
+        }
+    }
+
+    QAction *action(QMenu *group, const char *label, const QKeySequence &key, std::function<void()> callback)
+    {
+        auto *item = group->addAction(QString());
+        translated([item, label] { item->setText(tx(label)); });
         addAction(item);
         item->setShortcut(key);
         connect(item, &QAction::triggered, this, [this, callback] { if (!busy) guarded(callback); });
@@ -1951,18 +2188,19 @@ private:
             : locale.toString(count));
         queue.viewport()->update();
         if (!current()) {
-            imageTitle->setText(!dataset ? "Open a project or import a dataset"
-                : !queueModel.totalImages() ? "No images in this dataset"
-                : filter() == ImageQueueModel::Duplicates ? "Use Project → Find duplicate images" : "No matching images");
+            imageTitle->setText(!dataset ? tx("Open a project or import a dataset")
+                : !queueModel.totalImages() ? tx("No images in this dataset")
+                : filter() == ImageQueueModel::Duplicates ? tx("Use Project → Find duplicate images") : tx("No matching images"));
             imageTitle->setToolTip({});
             pendingLabel->clear();
+            updateLabelCounts();
             rejectAll->setEnabled(false);
             statusBar()->clearMessage();
             updateSelection(-1);
             return;
         }
         imageTitle->setText(current()->videoId ? queueModel.groupNames.value(current()->videoId)
-                                    + QString("  /  Frame %1 · Scene %2").arg(current()->frame).arg(current()->scene)
+                                    + "  /  " + tx("Frame %1 · Scene %2").arg(current()->frame).arg(current()->scene)
                                                : QFileInfo(current()->source).fileName());
         imageTitle->setToolTip(current()->relative);
         int pending = 0;
@@ -1976,20 +2214,22 @@ private:
             pending += box.origin == "pending";
             const auto name = category.itemText(category.findData(box.category));
             const auto score = box.confidence < 0 ? QString() : QString(" · %1%").arg(box.confidence * 100, 0, 'f', 1);
-            auto *item = new QListWidgetItem(name + "\n" + box.origin + score, &boxList);
-            QPixmap icon(16, 12);
-            icon.fill(Qt::transparent);
-            QPainter painter(&icon);
-            QPen pen(box.origin == "pending" ? QColor("#a57516") : QColor("#528065"), 2);
-            if (box.origin == "pending")
-                pen.setStyle(Qt::DashLine);
-            painter.setPen(pen);
-            painter.drawRect(1, 1, 13, 9);
-            painter.end();
-            item->setIcon(icon);
+            const auto origin = box.origin == "pending" ? tx("pending")
+                : box.origin == "approved"             ? tx("approved")
+                : box.origin == "manual"               ? tx("manual")
+                : box.origin == "imported"             ? tx("imported")
+                                                       : box.origin;
+            auto *item = new QListWidgetItem(name + "\n" + origin + score, &boxList);
+            const auto color = classColors.value(box.category, defaultClassColor(box.category));
+            item->setIcon(colorSwatch(color, 14, box.origin == "pending"));
+            if (hiddenClasses.contains(box.category)) {
+                item->setForeground(palette().color(QPalette::Disabled, QPalette::Text));
+                item->setToolTip(tx("This class is hidden on the image. Show it on the Labels tab."));
+            }
         }
         rejectAll->setEnabled(pending > 0);
-        pendingLabel->setText(QString("%1 pending in image").arg(pending));
+        pendingLabel->setText(tx("%1 pending in image").arg(pending));
+        updateLabelCounts();
         if (selected >= boxList.count() || (selected >= 0 && boxList.item(selected)->isHidden()))
             selected = -1;
         if (selected < 0
@@ -2008,10 +2248,10 @@ private:
         if (selected >= 0)
             category.setCurrentIndex(category.findData(current()->boxes[selected].category));
         updateSelection(selected);
-        statusBar()->showMessage(QString("%1 × %2 · %3 · %4 label issues%5%6%7")
+        statusBar()->showMessage(tx("%1 × %2 · %3 · %4 label issues%5%6%7")
             .arg(current()->size.width()).arg(current()->size.height()).arg(current()->labelState)
-            .arg(current()->issues.size()).arg(current()->empty ? " · marked empty" : "")
-            .arg(current()->reviewed ? " · reviewed" : " · unreviewed")
+            .arg(current()->issues.size()).arg(current()->empty ? " · " + tx("marked empty") : QString())
+            .arg(" · " + (current()->reviewed ? tx("reviewed") : tx("unreviewed")))
             .arg(current()->inferenceError.isEmpty() ? QString() : " · " + current()->inferenceError));
     }
 
@@ -2112,6 +2352,12 @@ private:
     }
 
     bool busy = false;
+    bool applyingTheme = false;
+    std::vector<std::function<void()>> translators;
+    QActionGroup *themeActions = nullptr;
+    QMap<int, QColor> classColors;
+    QSet<int> hiddenClasses;
+    QListWidget labelList;
     QSettings settings;
     QTimer saveTimer;
     QString positionKey;
@@ -2138,7 +2384,7 @@ private:
     QMenuBar *menu;
     QLabel *queueCount;
     QLabel *imageTitle;
-    QLabel *projectName;
+    PathLabel *projectName;
     QLabel *pendingLabel;
     QAction *approve;
     QAction *reject;
@@ -2180,7 +2426,9 @@ void Window::buildWorkbench()
     brand->setObjectName("brand");
     top->addWidget(brand);
     top->addSpacing(8);
-    top->addWidget(new QLabel("Workbench"));
+    auto *workbenchLabel = new QLabel;
+    translated([workbenchLabel] { workbenchLabel->setText(tx("Workbench")); });
+    top->addWidget(workbenchLabel);
     top->addStretch();
     auto *modelButton = new QToolButton;
     modelButton->setObjectName("autolabelModel");
@@ -2199,18 +2447,21 @@ void Window::buildWorkbench()
     split->setChildrenCollapsible(false);
     split->setHandleWidth(2);
     outer->addWidget(split, 1);
-    auto heading = [](const QString &text) {
-        auto *label = new QLabel(text);
+    auto heading = [this](const char *text) {
+        auto *label = new QLabel;
         label->setObjectName("sectionTitle");
+        translated([label, text] { label->setText(tx(text)); });
         return label;
     };
-    auto toolButton = [](QAction *action, const QString &text) {
+    auto toolButton = [this](QAction *action, const char *text) {
         auto *button = new QToolButton;
-        action->setIconText(text);
         button->setDefaultAction(action);
         button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        button->setText(text);
         button->setFocusPolicy(Qt::NoFocus);
+        translated([action, button, text] {
+            action->setIconText(tx(text));
+            button->setText(tx(text));
+        });
         return button;
     };
     auto *library = new QWidget;
@@ -2220,26 +2471,39 @@ void Window::buildWorkbench()
     queueHeader->addWidget(heading("IMAGE QUEUE"));
     queueHeader->addStretch();
     queueCount = new QLabel;
-    queueCount->setAccessibleName("Visible image count");
-    queueCount->setToolTip("Images shown in the queue. When filtered, the second number is the project total.");
+    translated([this] {
+        queueCount->setAccessibleName(tx("Visible image count"));
+        queueCount->setToolTip(tx("Images shown in the queue. When filtered, the second number is the project total."));
+    });
     queueHeader->addWidget(queueCount);
     left->addLayout(queueHeader);
     videoFilter.setObjectName("videoFilter");
-    videoFilter.setAccessibleName("Source video");
-    videoFilter.setToolTip("Choose one recording or show all groups. Click a group name to collapse or expand it.");
+    translated([this] {
+        videoFilter.setAccessibleName(tx("Source video"));
+        videoFilter.setToolTip(tx("Choose one recording or show all groups. Click a group name to collapse or expand it."));
+    });
     videoFilter.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     videoFilter.setMinimumContentsLength(12);
     videoFilter.hide();
     left->addWidget(&videoFilter);
-    queueFilter.addItems({"All images", "Pending only", "Unlabeled", "Low confidence", "Unreviewed",
-                          "Empty with detections", "Label issues", "Not processed", "Inference errors",
-                          "No matching detections", "One per scene", "Duplicate candidates"});
-    queueFilter.setAccessibleName("Image filter");
-    queueFilter.setToolTip("Unlabeled shows images with no annotations or pending suggestions, unless marked empty.");
+    static constexpr const char *filters[] = {
+        TX_NOOP("All images"),      TX_NOOP("Pending only"),     TX_NOOP("Unlabeled"),
+        TX_NOOP("Low confidence"),  TX_NOOP("Unreviewed"),       TX_NOOP("Empty with detections"),
+        TX_NOOP("Label issues"),    TX_NOOP("Not processed"),    TX_NOOP("Inference errors"),
+        TX_NOOP("No matching detections"), TX_NOOP("One per scene"), TX_NOOP("Duplicate candidates")
+    };
+    for (int i = 0; i < int(std::size(filters)); ++i)
+        queueFilter.addItem(QString());
+    translated([this] {
+        for (int i = 0; i < int(std::size(filters)); ++i)
+            queueFilter.setItemText(i, tx(filters[i]));
+        queueFilter.setAccessibleName(tx("Image filter"));
+        queueFilter.setToolTip(tx("Unlabeled shows images with no annotations or pending suggestions, unless marked empty."));
+        confidenceLimit.setPrefix(tx("Below "));
+    });
     left->addWidget(&queueFilter);
     confidenceLimit.setRange(0,1);
     confidenceLimit.setSingleStep(0.05);
-    confidenceLimit.setPrefix("Below ");
     confidenceLimit.setValue(0.5);
     confidenceLimit.hide();
     left->addWidget(&confidenceLimit);
@@ -2252,11 +2516,11 @@ void Window::buildWorkbench()
     queue.setMouseTracking(true);
     queue.setObjectName("imageQueue");
     left->addWidget(&queue, 1);
-    auto *rejectProjectButton = toolButton(rejectProject, rejectProject->text());
+    auto *rejectProjectButton = toolButton(rejectProject, "Reject all pending in project…");
     rejectProjectButton->setObjectName("rejectProjectPending");
     rejectProjectButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     left->addWidget(rejectProjectButton);
-    auto *removeButton = toolButton(removeImage, removeImage->text());
+    auto *removeButton = toolButton(removeImage, "Remove image from dataset");
     removeButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     left->addWidget(removeButton);
     split->addWidget(library);
@@ -2271,21 +2535,27 @@ void Window::buildWorkbench()
     imageTitle = new QLabel;
     imageTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     info->addWidget(imageTitle, 1);
-    auto *fit = new QPushButton("Fit");
+    auto *fit = new QPushButton;
+    translated([fit] { fit->setText(tx("Fit")); });
     connect(fit, &QPushButton::clicked, this, [this] { canvas.fit(); });
     info->addWidget(fit);
     center->addLayout(info);
-    canvas.setToolTip("Drag a box to move it or a corner to resize. Middle-drag to pan. Double-click to fit the image.");
+    tip(&canvas, "Drag a box to move it or a corner to resize. Middle-drag to pan. Double-click to fit the image.");
     center->addWidget(&canvas, 1);
     auto *tools = new QHBoxLayout;
     tools->setContentsMargins(9, 7, 9, 7);
     tools->setSpacing(4);
-    for (auto *tool : {selectTool, drawTool, panTool})
-        tools->addWidget(toolButton(tool, tool == drawTool ? QString("Draw") : tool->text()));
+    tools->addWidget(toolButton(selectTool, "Select"));
+    tools->addWidget(toolButton(drawTool, "Draw"));
+    tools->addWidget(toolButton(panTool, "Pan"));
     tools->addStretch();
     center->addLayout(tools);
-    auto *legend = new QLabel("<span style='color:#ffd465'>┄</span> Pending"
-                              "&nbsp;&nbsp;&nbsp;<span style='color:#a2efb0'>━</span> Annotation");
+    auto *legend = new QLabel;
+    translated([legend] {
+        legend->setText(QString("┄ %1      ━ %2      %3")
+                            .arg(tx("Pending"), tx("Annotation"), tx("Box color = class color")));
+    });
+    legend->setTextFormat(Qt::PlainText);
     legend->setContentsMargins(13, 1, 8, 8);
     center->addWidget(legend);
     split->addWidget(stage);
@@ -2296,25 +2566,67 @@ void Window::buildWorkbench()
     right->setContentsMargins(13, 13, 13, 13);
     right->setSpacing(9);
     right->addWidget(heading("INSPECTOR"));
-    auto *boxes = new QLabel("Image boxes");
-    boxes->setObjectName("boxHeading");
-    right->addWidget(boxes);
+    // Objects and labels side by side, as in the CVAT sidebar.
+    auto *tabs = new QTabWidget;
+    tabs->setObjectName("inspectorTabs");
+    tabs->setDocumentMode(true);
     boxList.setObjectName("boxList");
-    boxList.setToolTip("Double-click a box to zoom to it in the image.");
-    right->addWidget(&boxList, 1);
-    auto *classLabel = new QLabel("Selected class");
+    tip(&boxList, "Double-click a box to zoom to it in the image.");
+    tabs->addTab(&boxList, QString());
+    auto *labelsPage = new QWidget;
+    auto *labelsLayout = new QVBoxLayout(labelsPage);
+    labelsLayout->setContentsMargins(0, 4, 0, 0);
+    labelsLayout->setSpacing(2);
+    labelList.setObjectName("classVisibility");
+    labelsLayout->addWidget(&labelList, 1);
+    auto *labelButtons = new QHBoxLayout;
+    auto *showAll = new QToolButton;
+    showAll->setObjectName("labelsShowAll");
+    auto *hideAll = new QToolButton;
+    hideAll->setObjectName("labelsHideAll");
+    labelButtons->addWidget(showAll);
+    labelButtons->addWidget(hideAll);
+    labelButtons->addStretch();
+    labelsLayout->addLayout(labelButtons);
+    tabs->addTab(labelsPage, QString());
+    translated([tabs, showAll, hideAll] {
+        tabs->setTabText(0, tx("Objects"));
+        tabs->setTabText(1, tx("Labels"));
+        tabs->setTabToolTip(1, tx("Show or hide boxes of each class on the image"));
+        showAll->setText(tx("Show all"));
+        hideAll->setText(tx("Hide all"));
+    });
+    connect(showAll, &QToolButton::clicked, this, [this] { setClassesVisible({}); });
+    connect(hideAll, &QToolButton::clicked, this, [this] {
+        QSet<int> all;
+        for (int i = 0; i < labelList.count(); ++i)
+            all.insert(labelList.item(i)->data(Qt::UserRole).toInt());
+        setClassesVisible(all);
+    });
+    connect(&labelList, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+        auto hidden = hiddenClasses;
+        const int id = item->data(Qt::UserRole).toInt();
+        if (item->checkState() == Qt::Checked)
+            hidden.remove(id);
+        else
+            hidden.insert(id);
+        setClassesVisible(hidden);
+    });
+    right->addWidget(tabs, 1);
+    auto *classLabel = new QLabel;
+    translated([classLabel] { classLabel->setText(tx("Selected class")); });
     classLabel->setBuddy(&category);
     right->addWidget(classLabel);
     category.setObjectName("selectedClass");
     category.setMinimumContentsLength(9);
     category.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    category.setToolTip("Change the selected box class, or choose the class for a new box.");
+    tip(&category, "Change the selected box class, or choose the class for a new box.");
     auto *classRow = new QHBoxLayout;
     classRow->setSpacing(6);
     classRow->addWidget(&category, 1);
     auto *addClass = toolButton(addClassAction, "+");
     addClass->setObjectName("addClass");
-    addClass->setAccessibleName("Add class");
+    translated([addClass] { addClass->setAccessibleName(tx("Add class")); });
     addClass->setMinimumWidth(32);
     classRow->addWidget(addClass);
     right->addLayout(classRow);
@@ -2329,16 +2641,18 @@ void Window::buildWorkbench()
     });
     right->addWidget(quickClasses);
     auto *decisions = new QHBoxLayout;
-    for (auto *decision : {approve, reject}) {
-        auto *button = toolButton(decision, decision == approve ? "Approve  Y" : "Reject  N");
-        button->setObjectName(decision == approve ? "approve" : "reject");
+    auto *approveButton = toolButton(approve, "Approve  Y");
+    approveButton->setObjectName("approve");
+    auto *rejectButton = toolButton(reject, "Reject  N");
+    rejectButton->setObjectName("reject");
+    for (auto *button : { approveButton, rejectButton }) {
         button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         decisions->addWidget(button);
     }
     right->addLayout(decisions);
     auto *reviewTools = new QHBoxLayout;
-    reviewTools->addWidget(toolButton(markEmpty,"Empty  E"));
-    reviewTools->addWidget(toolButton(reviewed,"Reviewed  R"));
+    reviewTools->addWidget(toolButton(markEmpty, "Empty  E"));
+    reviewTools->addWidget(toolButton(reviewed, "Reviewed  R"));
     right->addLayout(reviewTools);
     auto *rejectAllButton = toolButton(rejectAll, "Reject pending on this image");
     rejectAllButton->setObjectName("rejectAllPending");
@@ -2359,43 +2673,12 @@ void Window::buildWorkbench()
         split->setStretchFactor(i, i == 1 ? 1 : 0);
     split->setSizes({220, 798, 232});
     setCentralWidget(shell);
-    projectName = new QLabel("No project open");
+    projectName = new PathLabel;
+    projectName->setPath({}, tx("No project open"));
     pendingLabel = new QLabel;
     statusBar()->addPermanentWidget(projectName);
     statusBar()->addPermanentWidget(pendingLabel);
-    setStyleSheet(R"(
-        #workbench, QStatusBar { background: #f6f7f3; color: #26382c; }
-        #workbench QLabel, QStatusBar QLabel { color: #26382c; }
-        #header, #inspector { background: #ffffff; }
-        #header { border-bottom: 1px solid #d5dcd5; }
-        #brand, #boxHeading { font-weight: bold; }
-        #boxHeading { font-size: 18px; }
-        #workbench #mark { color: #233720; background: #c3ef8c; font-size: 19px; border-radius: 6px; }
-        #sectionTitle { color: #546459; font-size: 11px; font-weight: bold; }
-        QSplitter::handle { background: #d5dcd5; }
-        #imageQueue, #boxList { background: transparent; color: #26382c; border: none; outline: none; }
-        #boxList::item { padding: 5px 3px; }
-        #boxList::item:selected { background: #e1eedc; color: #215d41; border-radius: 4px; }
-        QMenuBar, QMenuBar::item { background: #ffffff; color: #26382c; }
-        QMenuBar::item { padding: 5px 9px; }
-        QMenuBar::item:selected { background: #e1eedc; }
-        #canvasStage { background: #202924; }
-        #canvasStage QLabel { color: #d2dbd3; }
-        #canvasStage QToolButton, #canvasStage QPushButton { padding: 5px 9px; color: #eef4ef; background: #35423a; border: none; border-radius: 4px; }
-        #canvasStage QToolButton:checked { color: #1d3322; background: #c4dfa7; }
-        #inspector QToolButton { padding: 7px 5px; border: 1px solid #cbd5cd; border-radius: 5px; }
-        #inspector #addClass { padding: 2px 6px; background: #e1eedc; font-size: 18px; font-weight: bold; }
-        #inspector #addClass:hover { background: #c3ef8c; }
-        #approve { background: #c3ef8c; color: #22351c; }
-        #reject, #rejectAllPending, #undo { background: #ffffff; color: #27382e; }
-        #inspector QToolButton:disabled { background: #f0f2ed; color: #68746c; }
-        #inspector QToolButton:checked { background: #c3ef8c; color: #22351c; }
-        #quickClasses QToolButton { padding: 4px 5px; background: #f5f8f4; color: #26382c; }
-        #quickClasses QToolButton:hover { background: #e1eedc; border-color: #80a37a; }
-        #quickClasses QToolButton:checked { color: #19371c; background: #c3ef8c; border-color: #7ca660; font-weight: bold; }
-        #quickClasses #editQuickClasses { border: none; background: transparent; padding: 2px 4px; color: #356338; }
-        #quickClasses #editQuickClasses:hover { background: #e1eedc; }
-    )");
+    applyTheme(Theme::preference(), false);
 }
 
 std::unique_ptr<QMainWindow> createEditor(const QString &path)
