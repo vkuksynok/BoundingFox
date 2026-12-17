@@ -115,7 +115,9 @@ void apply(const QString &choice)
     if (present.compare(wanted, Qt::CaseInsensitive) != 0)
         if (auto *created = QStyleFactory::create(wanted))
             QApplication::setStyle(created);
-    QApplication::setPalette(useDark ? darkPalette() : QApplication::style()->standardPalette());
+    // An empty palette resolves to the platform palette, as before themes existed.
+    // The style's standardPalette() would bring back the old gray Windows colors.
+    QApplication::setPalette(useDark ? darkPalette() : QPalette());
 }
 
 const ThemeColors &colors()
@@ -150,6 +152,8 @@ QString workbenchStyleSheet()
         #canvasStage QLabel { color: @stageText; }
         #canvasStage QToolButton, #canvasStage QPushButton { padding: 5px 9px; color: #eef4ef; background: @stageControl; border: none; border-radius: 4px; }
         #canvasStage QToolButton:checked { color: #1d3322; background: #c4dfa7; }
+        #canvasStage #hiddenClasses { color: #2b2105; background: #ffd465; font-weight: bold; }
+        #canvasStage #hiddenClasses:hover { background: #ffe08f; }
         #inspector QToolButton { padding: 7px 5px; color: @text; background: @control; border: 1px solid @controlBorder; border-radius: 5px; }
         #inspector QToolButton:hover { border-color: @link; }
         #inspector #addClass { padding: 2px 6px; background: @soft; font-size: 18px; font-weight: bold; }

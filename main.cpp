@@ -9,6 +9,7 @@
 #include <QActionGroup>
 #include <QDesktopServices>
 #include <QStyleHints>
+#include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QCheckBox>
 #include <QDir>
@@ -205,6 +206,14 @@ public:
             fill.setAlpha(index == selected ? 46 : pending ? 0 : 18);
             auto *rectangle = graphics.addRect(boxes[index].rect, pen, fill);
             rectangle->setZValue(index == selected ? 2 : 1);
+            if (pending) {
+                // White under the dashes makes suggestions stand out from annotations of the same class.
+                auto *under = new QGraphicsRectItem(boxes[index].rect, rectangle);
+                QPen gap(QColor(255, 255, 255, 220), pen.widthF());
+                gap.setCosmetic(true);
+                under->setPen(gap);
+                under->setFlag(QGraphicsItem::ItemStacksBehindParent);
+            }
             rectangles.append(rectangle);
         }
         if (selected >= 0 && selected < rectangles.size() && rectangles[selected]) {
@@ -534,6 +543,41 @@ private:
     std::optional<int> resizeCorner;
 };
 
+// Check boxes on the Labels tab drawn in theme colors. Fusion's dark indicator is nearly invisible.
+class VisibilityDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyledItemDelegate::paint(painter, option, index);
+        QStyleOptionViewItem item(option);
+        initStyleOption(&item, index);
+        if (!(item.features & QStyleOptionViewItem::HasCheckIndicator))
+            return;
+        const auto *style = item.widget ? item.widget->style() : QApplication::style();
+        const QRect area = style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &item, item.widget);
+        const int side = qMin(area.width(), area.height()) + 2;
+        QRectF box(0, 0, side, side);
+        box.moveCenter(QRectF(area).center());
+        const auto &theme = Theme::colors();
+        const bool checked = item.checkState == Qt::Checked;
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(checked ? theme.link : theme.muted, 1.5));
+        painter->setBrush(checked ? theme.accent : theme.panel);
+        painter->drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+        if (checked) {
+            painter->setPen(QPen(theme.accentText, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            const QPointF mark[] = { { box.left() + side * 0.25, box.top() + side * 0.52 },
+                                     { box.left() + side * 0.43, box.top() + side * 0.70 },
+                                     { box.left() + side * 0.76, box.top() + side * 0.32 } };
+            painter->drawPolyline(mark, 3);
+        }
+        painter->restore();
+    }
+};
+
 // Project path in the status bar. Long paths are shortened in the middle, and a click opens the folder.
 class PathLabel final : public QLabel {
 public:
@@ -748,6 +792,18 @@ public:
                                             "Draw any missing objects or press E to confirm an empty image."));
                 return;
             }
+            if (!current()->reviewed
+                && std::any_of(current()->boxes.cbegin(), current()->boxes.cend(), [this](const ::Box &box) {
+                       return box.origin != "rejected" && hiddenClasses.contains(box.category);
+                   })
+                && QMessageBox::question(this, tx("Hidden classes"),
+                                         tx("Some boxes on this image belong to hidden classes and are not shown. "
+                                            "Mark the image reviewed anyway?"),
+                                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                       != QMessageBox::Yes) {
+                reviewed->setChecked(false);
+                return;
+            }
             change([](Image &image) { image.reviewed = !image.reviewed; });
         });
         reviewed->setAutoRepeat(false);
@@ -823,6 +879,15 @@ public:
                     }
                 }, false, selectedAfter);
                 replacement.clear();
+                // A new box of a hidden class would vanish as soon as it is deselected.
+                const int drawn = category.currentData().toInt();
+                if (index < 0 && hiddenClasses.contains(drawn)) {
+                    auto hidden = hiddenClasses;
+                    hidden.remove(drawn);
+                    setClassesVisible(hidden);
+                    statusBar()->showMessage(
+                        tx("%1 is visible again: a new box was drawn with this class.").arg(category.currentText()));
+                }
             });
         };
     }
@@ -2077,8 +2142,15 @@ private:
 #endif
     }
 
+    void updateHiddenIndicator()
+    {
+        hiddenIndicator->setVisible(!hiddenClasses.isEmpty());
+        hiddenIndicator->setText(tx("Hidden classes: %1 · Show all").arg(hiddenClasses.size()));
+    }
+
     void updateLabelCounts()
     {
+        updateHiddenIndicator();
         QMap<int, int> counts;
         if (current())
             for (const auto &box : current()->boxes)
@@ -2249,10 +2321,20 @@ private:
             category.setCurrentIndex(category.findData(current()->boxes[selected].category));
         updateSelection(selected);
         statusBar()->showMessage(tx("%1 × %2 · %3 · %4 label issues%5%6%7")
-            .arg(current()->size.width()).arg(current()->size.height()).arg(current()->labelState)
+            .arg(current()->size.width()).arg(current()->size.height()).arg(labelStateText(current()->labelState))
             .arg(current()->issues.size()).arg(current()->empty ? " · " + tx("marked empty") : QString())
             .arg(" · " + (current()->reviewed ? tx("reviewed") : tx("unreviewed")))
             .arg(current()->inferenceError.isEmpty() ? QString() : " · " + current()->inferenceError));
+    }
+
+    static QString labelStateText(const QString &state)
+    {
+        // The state of the source label file, as recorded on import.
+        return state == "missing"   ? tx("missing")
+            : state == "empty"     ? tx("empty")
+            : state == "populated" ? tx("populated")
+            : state == "invalid"   ? tx("invalid")
+                                   : state;
     }
 
     void applyClass()
@@ -2358,6 +2440,7 @@ private:
     QMap<int, QColor> classColors;
     QSet<int> hiddenClasses;
     QListWidget labelList;
+    QToolButton *hiddenIndicator = nullptr;
     QSettings settings;
     QTimer saveTimer;
     QString positionKey;
@@ -2535,6 +2618,14 @@ void Window::buildWorkbench()
     imageTitle = new QLabel;
     imageTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     info->addWidget(imageTitle, 1);
+    hiddenIndicator = new QToolButton;
+    hiddenIndicator->setObjectName("hiddenClasses");
+    hiddenIndicator->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    hiddenIndicator->setFocusPolicy(Qt::NoFocus);
+    hiddenIndicator->hide();
+    tip(hiddenIndicator, "Show all hidden classes");
+    connect(hiddenIndicator, &QToolButton::clicked, this, [this] { setClassesVisible({}); });
+    info->addWidget(hiddenIndicator);
     auto *fit = new QPushButton;
     translated([fit] { fit->setText(tx("Fit")); });
     connect(fit, &QPushButton::clicked, this, [this] { canvas.fit(); });
@@ -2578,6 +2669,7 @@ void Window::buildWorkbench()
     labelsLayout->setContentsMargins(0, 4, 0, 0);
     labelsLayout->setSpacing(2);
     labelList.setObjectName("classVisibility");
+    labelList.setItemDelegate(new VisibilityDelegate(&labelList));
     labelsLayout->addWidget(&labelList, 1);
     auto *labelButtons = new QHBoxLayout;
     auto *showAll = new QToolButton;

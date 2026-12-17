@@ -214,6 +214,48 @@ void exerciseQuickClasses(const QDir &dir, const QString &yaml)
     check(button(1)->text().contains("cat") && button(4)->isVisible(), "deleted class retained in quick panel");
 }
 
+void exerciseHiddenClasses(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("hidden.sqlite");
+    check(Dataset::create(path, yaml), "hidden class fixture");
+    Dataset project(path);
+    auto image = project.images().first();
+    image.boxes.append({ 1, QRectF(8, 8, 20, 20), "manual" });
+    project.save(image);
+    auto win = createEditor(path);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(50);
+    auto *labels = win->findChild<QListWidget *>("classVisibility");
+    auto *indicator = win->findChild<QToolButton *>("hiddenClasses");
+    auto *category = win->findChild<QComboBox *>("selectedClass");
+    auto *canvas = win->findChild<QGraphicsView *>();
+    check(labels && indicator && !indicator->isVisible(), "hidden class indicator shown without hidden classes");
+    labels->item(1)->setCheckState(Qt::Unchecked);
+    check(indicator->isVisible() && indicator->text().contains("1"), "hidden class indicator missing");
+    bool asked = false;
+    QTimer::singleShot(0, [&] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            asked = true;
+            box->button(QMessageBox::No)->click();
+        }
+    });
+    QTest::keyClick(win.get(), Qt::Key_R);
+    check(asked && !Dataset(path).images().first().reviewed, "reviewing with hidden boxes did not ask first");
+    win->activateWindow();
+    QTest::qWait(30);
+    category->setCurrentIndex(category->findData(1));
+    QTest::keyClick(win.get(), Qt::Key_B);
+    const auto start = canvas->mapFromScene(QPointF(60, 30));
+    const auto end = canvas->mapFromScene(QPointF(90, 60));
+    QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(canvas->viewport(), end);
+    QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    check(Dataset(path).images().first().boxes.size() == 2, "box with a hidden class not saved");
+    check(labels->item(1)->checkState() == Qt::Checked && !indicator->isVisible(),
+          "drawing with a hidden class did not show it again");
+}
+
 void exerciseClasses(const QDir &dir, const QString &yaml)
 {
     const auto path = dir.filePath("manual.sqlite");
@@ -571,6 +613,7 @@ int main(int argc, char **argv)
         exerciseDrawingGuides(dir, yaml.fileName());
         exerciseQuickClasses(dir, yaml.fileName());
         exerciseClasses(dir, yaml.fileName());
+        exerciseHiddenClasses(dir, yaml.fileName());
         const auto db = dir.filePath("review.sqlite");
         check(Dataset::create(db, yaml.fileName()), "import failed");
         Dataset project(db);
