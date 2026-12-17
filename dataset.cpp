@@ -261,7 +261,7 @@ Dataset::Dataset(const QString &database, bool initialize)
         const int schemaVersion = version.value(0).toInt();
         version.finish();
         QString backup;
-        if (!initialize && schemaVersion >= 0 && schemaVersion < 4) {
+        if (!initialize && schemaVersion >= 0 && schemaVersion < 5) {
             backup = QFileInfo(database).absoluteFilePath() + ".pre-BoundingFox-" +
                      QUuid::createUuid().toString(QUuid::Id128).left(12) + ".sqlite";
             query(db, "VACUUM INTO ?", {backup});
@@ -298,7 +298,7 @@ Dataset::Dataset(const QString &database, bool initialize)
             query(db, "DELETE FROM suggestions WHERE state = 'rejected'");
             query(db, "PRAGMA user_version = 3");
             migration.commit();
-        } else if (schemaVersion != 3 && schemaVersion != 4) {
+        } else if (schemaVersion != 3 && schemaVersion != 4 && schemaVersion != 5) {
             fail("Unsupported project database version.");
         }
         if (schemaVersion < 4) {
@@ -320,8 +320,6 @@ Dataset::Dataset(const QString &database, bool initialize)
                 "CREATE TABLE IF NOT EXISTS scores(image INTEGER, key TEXT, confidence REAL, PRIMARY KEY(image,key))");
             query(db, "CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY, value TEXT)");
             query(db, "CREATE TABLE IF NOT EXISTS notices(message TEXT)");
-            if (!backup.isEmpty())
-                query(db, "INSERT INTO notices VALUES (?)", { "Backup before upgrade · " + backup });
             auto old = query(db, "SELECT id,source FROM images WHERE digest IS NULL");
             int baselines = 0, missing = 0;
             while (old.next()) {
@@ -343,6 +341,31 @@ Dataset::Dataset(const QString &database, bool initialize)
                           "Legacy project. %1 files were fingerprinted at upgrade. Earlier changes cannot be detected.")
                           .arg(baselines) });
             query(db, "PRAGMA user_version=4");
+            migration.commit();
+        }
+        if (schemaVersion < 5) {
+            Transaction migration(db);
+            query(db, "CREATE TABLE IF NOT EXISTS videos(id INTEGER PRIMARY KEY, source TEXT NOT NULL, "
+                      "digest TEXT NOT NULL UNIQUE, folder TEXT NOT NULL UNIQUE)");
+            auto fields = query(db, "PRAGMA table_info(images)");
+            bool linked = false;
+            while (fields.next())
+                linked |= fields.value(1).toString() == "video_id";
+            fields.finish();
+            if (!linked)
+                query(db, "ALTER TABLE images ADD COLUMN video_id INTEGER REFERENCES videos(id)");
+            // Version 4 recorded a single video. Its frame names and IDs stay unchanged.
+            query(db,
+                  "INSERT INTO videos(id,source,digest,folder) "
+                  "SELECT 1,v.value,h.value,'images/train' FROM metadata v, metadata h "
+                  "WHERE v.name='video' AND h.name='videoHash' AND NOT EXISTS (SELECT 1 FROM videos)");
+            query(db,
+                  "UPDATE images SET video_id=1 WHERE frame>=0 AND video_id IS NULL "
+                  "AND EXISTS (SELECT 1 FROM videos WHERE id=1 AND folder='images/train')");
+            query(db, "CREATE UNIQUE INDEX IF NOT EXISTS video_frame ON images(video_id,frame)");
+            if (!backup.isEmpty())
+                query(db, "INSERT INTO notices VALUES (?)", { "Backup before upgrade · " + backup });
+            query(db, "PRAGMA user_version=5");
             migration.commit();
         }
     } catch (...) {
@@ -403,15 +426,16 @@ QString Dataset::publishVideo(QTemporaryDir &stage, const QString &directory,
         // The database and its images move together. Store only their final paths.
         Dataset project(database);
         Transaction transaction(project.db);
-        query(project.db, "UPDATE project SET root = ?", {root});
-        const auto updated = query(project.db, "UPDATE images SET source = ? || relative", {root + "/"});
+        query(project.db, "UPDATE project SET root = ?", { root });
+        const auto updated = query(project.db, "UPDATE images SET source = ? || relative", { root + "/" });
         if (updated.numRowsAffected() != frameCount)
             fail("Some extracted frames could not be imported. Check JPEG support.");
         const auto info = QJsonDocument::fromJson(read(stage.filePath("video.json")).toUtf8()).object();
-        for (const auto &key : QStringList{"video", "videoHash"})
-            query(project.db, "INSERT INTO metadata VALUES (?,?)", {key, info.value(key).toString()});
-        query(project.db, "UPDATE images SET scene=CAST(substr(relative,15,8) AS INTEGER), "
-                          "frame=CAST(substr(relative,25,10) AS INTEGER)");
+        query(project.db, "INSERT INTO videos(id,source,digest,folder) VALUES (1,?,?,'images/train')",
+              { info.value("video").toString(), info.value("videoHash").toString() });
+        query(project.db,
+              "UPDATE images SET video_id=1,scene=CAST(substr(relative,15,8) AS INTEGER), "
+              "frame=CAST(substr(relative,25,10) AS INTEGER)");
         transaction.commit();
     }
     if (progress && !progress(frameCount, "Publishing video project"))
@@ -595,6 +619,68 @@ QMap<int, QString> Dataset::classes() const
     return result;
 }
 
+qint64 Dataset::nextClassId() const
+{
+    // A deleted ID may still be referenced by an older session or a saved model mapping.
+    auto row = query(db, "SELECT MAX(COALESCE((SELECT MAX(id)+1 FROM classes),0),"
+                         "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE name='next_class_id'),0))");
+    row.next();
+    return row.value(0).toLongLong();
+}
+
+void Dataset::updateClasses(const QMap<int, QString> &original, const QMap<int, QString> &names,
+                            const QMap<int, int> &merges)
+{
+    Transaction transaction(db);
+    if (original != classes())
+        fail("The class list changed in another session. Reopen this project before editing classes.");
+    if (names.isEmpty())
+        fail("Keep at least one class in the project.");
+    const auto next = nextClassId();
+    QSet<QString> used;
+    for (auto it = names.cbegin(); it != names.cend(); ++it) {
+        const auto name = it.value().trimmed();
+        const auto key = name.toCaseFolded();
+        if (name.isEmpty() || used.contains(key))
+            fail("Class names must be nonempty and unique.");
+        used.insert(key);
+        if (!original.contains(it.key())) {
+            if (it.key() < next)
+                fail("This class ID has already been used.");
+            query(db, "INSERT INTO classes(id,name) VALUES (?,?)", {it.key(), name});
+        } else if (it.value() != original.value(it.key())) {
+            query(db, "UPDATE classes SET name=? WHERE id=?", {name, it.key()});
+        }
+    }
+
+    for (auto it = merges.cbegin(); it != merges.cend(); ++it) {
+        if (!original.contains(it.key()) || names.contains(it.key()) || !names.contains(it.value()))
+            fail("Invalid class merge. Choose another destination class.");
+    }
+    for (auto it = original.cbegin(); it != original.cend(); ++it) {
+        const int id = it.key();
+        if (names.contains(id))
+            continue;
+        // Include removed images so they remain restorable. Approval state, scores
+        // and suggestion identities do not change when moving a box.
+        if (merges.contains(id)) {
+            const int target = merges.value(id);
+            query(db, "UPDATE images SET revision=revision+1 WHERE id IN ("
+                      "SELECT image FROM boxes WHERE category=? UNION SELECT image FROM suggestions WHERE category=?)",
+                  {id, id});
+            query(db, "UPDATE boxes SET category=? WHERE category=?", {target, id});
+            query(db, "UPDATE suggestions SET category=? WHERE category=?", {target, id});
+        } else if (query(db, "SELECT 1 FROM boxes WHERE category=? UNION ALL "
+                             "SELECT 1 FROM suggestions WHERE category=? LIMIT 1", {id, id}).next()) {
+            fail("This class is in use. Merge it into another class to keep its boxes.");
+        }
+        query(db, "DELETE FROM classes WHERE id=?", {id});
+    }
+    query(db, "INSERT OR REPLACE INTO metadata(name,value) VALUES ('next_class_id',?)",
+          {qMax(next, qint64(names.lastKey()) + 1)});
+    transaction.commit();
+}
+
 QVector<int> Dataset::ensureClasses(const QStringList &names)
 {
     QVector<int> ids;
@@ -608,7 +694,7 @@ QVector<int> Dataset::ensureClasses(const QStringList &names)
         if (!byName.contains(key))
             byName.insert(key, entry.key());
     }
-    qint64 next = existing.isEmpty() ? 0 : qint64(existing.lastKey()) + 1;
+    qint64 next = nextClassId();
     for (const auto &requested : names) {
         const auto name = requested.trimmed();
         if (name.isEmpty())
@@ -627,14 +713,14 @@ QVector<int> Dataset::ensureClasses(const QStringList &names)
     return ids;
 }
 
-QVector<Image> Dataset::images(bool includeSuggestions, bool includeRemoved) const
+QVector<Image> Dataset::images(bool includeSuggestions, bool includeRemoved, int videoId) const
 {
     QVector<Image> result;
     auto rows = query(db,
                       "SELECT id, source, relative, split, width, height, label_state, issues, empty,removed,"
-                      "revision,digest,upright,reviewed,inference,inference_error,run_key,scene,frame "
-                      "FROM images WHERE removed = 0 OR ? ORDER BY id",
-                      { includeRemoved });
+                      "revision,digest,upright,reviewed,inference,inference_error,run_key,scene,frame,video_id "
+                      "FROM images WHERE (removed = 0 OR ?) AND (? < 0 OR video_id=?) ORDER BY id",
+                      { includeRemoved, videoId, videoId });
     while (rows.next()) {
         const auto issues = rows.value(7).toString();
         result.append({ rows.value(0).toInt(),
@@ -655,10 +741,16 @@ QVector<Image> Dataset::images(bool includeSuggestions, bool includeRemoved) con
                         rows.value(15).toString(),
                         rows.value(16).toString(),
                         rows.value(17).toInt(),
-                        rows.value(18).toInt() });
+                        rows.value(18).toInt(),
+                        rows.value(19).toInt() });
     }
-    const auto append = [&](const QString &sql) {
-        auto boxes = query(db, sql);
+    const auto append = [&](QString sql, const QString &order) {
+        QVariantList params;
+        if (videoId >= 0) {
+            sql += " WHERE image IN (SELECT id FROM images WHERE video_id=?)";
+            params.append(videoId);
+        }
+        auto boxes = query(db, sql + order, params);
         int index = 0;
         while (boxes.next()) {
             while (index < result.size() && result[index].id < boxes.value(0).toInt())
@@ -672,11 +764,13 @@ QVector<Image> Dataset::images(bool includeSuggestions, bool includeRemoved) con
         }
     };
     append("SELECT image, category, x, y, w, h, origin, suggestion_key, "
-           "(SELECT confidence FROM scores WHERE image=boxes.image AND key=boxes.suggestion_key) FROM boxes ORDER BY image, id");
+           "(SELECT confidence FROM scores WHERE image=boxes.image AND key=boxes.suggestion_key) FROM boxes",
+           " ORDER BY image, id");
     if (includeSuggestions)
         append("SELECT image, category, x, y, w, h, state, key, "
                "(SELECT confidence FROM scores WHERE image=suggestions.image AND key=suggestions.key) "
-               "FROM suggestions ORDER BY image, rowid");
+               "FROM suggestions",
+               " ORDER BY image, rowid");
     return result;
 }
 
@@ -902,16 +996,99 @@ QString Dataset::root() const
     return row.value(0).toString();
 }
 
-QString Dataset::videoSource() const
+QMap<int, VideoSource> Dataset::videos() const
 {
-    auto row = query(db, "SELECT value FROM metadata WHERE name='video'");
-    return row.next() ? row.value(0).toString() : QString();
+    QMap<int, VideoSource> result;
+    auto rows = query(db, "SELECT id,source,digest,folder FROM videos ORDER BY id");
+    while (rows.next())
+        result.insert(rows.value(0).toInt(),
+                      { rows.value(1).toString(), rows.value(2).toString(), rows.value(3).toString() });
+    return result;
 }
 
-QString Dataset::videoHash() const
+QString Dataset::videoSource(int videoId) const
 {
-    auto row = query(db, "SELECT value FROM metadata WHERE name='videoHash'");
-    return row.next() ? row.value(0).toString() : QString();
+    return videos().value(videoId).path;
+}
+
+QString Dataset::videoHash(int videoId) const
+{
+    return videos().value(videoId).digest;
+}
+
+QString Dataset::videoRoot() const
+{
+    // Never put extracted frames in the original dataset of a YAML import.
+    if (videos().value(1).folder == "images/train")
+        return root();
+    return QFileInfo(db.databaseName()).absoluteFilePath() + ".media";
+}
+
+QString Dataset::videoStagingFolder() const
+{
+    return videos().value(1).folder == "images/train" ? root() : QFileInfo(db.databaseName()).absolutePath();
+}
+
+int Dataset::appendVideo(QTemporaryDir &stage, int frameCount, const Progress &progress)
+{
+    const auto info = QJsonDocument::fromJson(read(stage.filePath("video.json")).toUtf8()).object();
+    const auto source = info.value("video").toString();
+    const auto digest = info.value("videoHash").toString();
+    if (source.isEmpty() || digest.size() != 64)
+        fail("Missing video source or fingerprint.");
+    const QDir frames(stage.filePath("images/train"));
+    const auto files = frames.entryList({ "*.jpg" }, QDir::Files, QDir::Name);
+    if (frameCount <= 0 || files.size() != frameCount)
+        fail("Incomplete set of extracted frames.");
+
+    Transaction transaction(db);
+    if (query(db, "SELECT 1 FROM videos WHERE digest=?", { digest }).next())
+        fail("This video is already in the project.");
+    const auto base = videoRoot();
+    const auto sources = videos();
+    const int id = sources.isEmpty() ? 1 : sources.lastKey() + 1;
+    auto folder = QString("images/train/video-%1").arg(id, 4, 10, QChar('0'));
+    // A project imported from YAML can already contain the same relative folder.
+    while (query(db, "SELECT 1 FROM images WHERE relative LIKE ? LIMIT 1", { folder + "/%" }).next())
+        folder += "-new";
+    const auto destination = absolute(base, folder);
+    if (QFileInfo::exists(destination) || QFileInfo(destination).isSymLink())
+        fail("Frame folder already exists: " + destination);
+    query(db, "INSERT INTO videos(id,source,digest,folder) VALUES (?,?,?,?)", { id, source, digest, folder });
+    const QRegularExpression pattern("^s([0-9]+)_f([0-9]+)\\.jpg$");
+    int processed = 0;
+    for (const auto &name : files) {
+        if (progress && !progress(processed++, "Checking new frames"))
+            return 0;
+        const auto match = pattern.match(name);
+        bool ok = false;
+        const int scene = match.captured(1).toInt();
+        const int frame = match.captured(2).toInt(&ok);
+        const auto file = frames.filePath(name);
+        const auto size = QImageReader(file).size();
+        if (!ok || scene < 1 || size.isEmpty())
+            fail("Invalid extracted frame: " + name);
+        const auto relative = folder + "/" + name;
+        query(db,
+              "INSERT INTO "
+              "images(source,relative,split,width,height,label_state,issues,empty,digest,scene,frame,video_id) "
+              "VALUES (?,?,'train',?,?,'missing','',0,?,?,?,?)",
+              { absolute(base, relative), relative, size.width(), size.height(), fingerprint(file), scene, frame, id });
+    }
+    if (progress && !progress(processed, "Adding video to project"))
+        return 0;
+    const auto parent = QFileInfo(destination).absolutePath();
+    if (!QDir().mkpath(parent) || !within(QFileInfo(base).canonicalFilePath(), QFileInfo(parent).canonicalFilePath()))
+        fail("Cannot create the video frame folder.");
+    // Publish a single new directory, without opening any existing frame for writing.
+    publish(frames.absolutePath(), destination);
+    try {
+        transaction.commit();
+    } catch (...) {
+        publish(destination, frames.absolutePath());
+        throw;
+    }
+    return id;
 }
 
 QStringList Dataset::notices() const
@@ -930,12 +1107,15 @@ bool Dataset::relocate(const QString &directory, const Progress &progress, bool 
         fail("Select the folder containing the source images.");
     Transaction transaction(db);
     const auto snapshot = images(false, true);
+    const auto media = videoRoot();
+    const bool separateMedia = videos().value(1).folder != "images/train";
     int processed = 0;
     for (auto image : snapshot) {
         if (progress && !progress(processed++, "Verifying files"))
             return false;
-        image.source = absolute(target, image.relative);
-        if (!within(target, image.source))
+        const auto base = image.videoId && separateMedia ? media : target;
+        image.source = absolute(base, image.relative);
+        if (!within(base, image.source))
             fail("Invalid path: " + image.relative);
         if (image.digest.isEmpty()) {
             if (!trustLegacyFiles)
@@ -951,29 +1131,33 @@ bool Dataset::relocate(const QString &directory, const Progress &progress, bool 
     return true;
 }
 
-int Dataset::addFrame(const QString &file, int scene, int frame)
+int Dataset::addFrame(const QString &file, int scene, int frame, int videoId)
 {
-    if (videoSource().isEmpty() || scene <= 0 || frame < 0)
+    const auto folder = videos().value(videoId).folder;
+    if (folder.isEmpty() || scene <= 0 || frame < 0)
         fail("Invalid video frame.");
     Transaction transaction(db);
-    auto existing = query(db, "SELECT id,removed FROM images WHERE frame=?", { frame });
+    auto existing = query(db, "SELECT id,removed FROM images WHERE video_id=? AND frame=?", { videoId, frame });
     if (existing.next()) {
         if (existing.value(1).toBool())
             fail("The frame is excluded. Restore it from Removed images.");
         return existing.value(0).toInt();
     }
-    const auto relative
-        = QString("images/train/s%1_f%2.jpg").arg(scene, 8, 10, QChar('0')).arg(frame, 10, 10, QChar('0'));
-    const auto dest = absolute(root(), relative);
+    const auto relative = folder + QString("/s%1_f%2.jpg").arg(scene, 8, 10, QChar('0')).arg(frame, 10, 10, QChar('0'));
+    const auto base = videoRoot();
+    const auto dest = absolute(base, relative);
+    if (!within(base, dest))
+        fail("Invalid frame path.");
     const auto size = QImageReader(file).read().size();
     if (size.isEmpty() || !QFile::copy(file, dest))
         fail("Cannot add frame: " + dest);
     try {
-        const auto row = query(
-            db,
-            "INSERT INTO images(source,relative,split,width,height,label_state,issues,empty,digest,scene,frame) "
-            "VALUES (?,?,'train',?,?,'missing','',0,?,?,?)",
-            { dest, relative, size.width(), size.height(), fingerprint(dest), scene, frame });
+        const auto row
+            = query(db,
+                    "INSERT INTO "
+                    "images(source,relative,split,width,height,label_state,issues,empty,digest,scene,frame,video_id) "
+                    "VALUES (?,?,'train',?,?,'missing','',0,?,?,?,?)",
+                    { dest, relative, size.width(), size.height(), fingerprint(dest), scene, frame, videoId });
         const int id = row.lastInsertId().toInt();
         transaction.commit();
         return id;
@@ -1016,7 +1200,7 @@ ExportPlan buildPlan(const QVector<Image> &images, const QMap<int, QString> &nam
 
     auto &counts = plan.counts;
     counts["Pending suggestions omitted"] = 0;
-    QMap<int, QVector<int>> groups;
+    QMap<QPair<int, int>, QVector<int>> groups;
     for (const auto &image : images) {
         if (image.removed)
             continue;
@@ -1047,7 +1231,7 @@ ExportPlan buildPlan(const QVector<Image> &images, const QMap<int, QString> &nam
         }
         plan.splits.insert(image.id, image.split);
         if (image.scene > 0)
-            groups[image.scene].append(image.id);
+            groups[options.splitByVideo ? qMakePair(image.videoId, 0) : image.sceneKey()].append(image.id);
     }
 
     if (options.validation || options.test) {
@@ -1055,7 +1239,9 @@ ExportPlan buildPlan(const QVector<Image> &images, const QMap<int, QString> &nam
         if (options.validation < 0 || options.test < 0 || options.validation + options.test >= 100)
             plan.errors.append("Leave at least 1% for training.");
         else if (n < 1 + (options.validation > 0) + (options.test > 0))
-            plan.errors.append("Not enough labeled scenes. Choose fewer splits or add more scenes.");
+            plan.errors.append(options.splitByVideo
+                                   ? "Not enough labeled videos. Choose fewer splits or split by scene."
+                                   : "Not enough labeled scenes. Choose fewer splits or add more scenes.");
         else {
             // Reserve whole contiguous blocks of scenes. Never split one scene across sets.
             const int val = options.validation

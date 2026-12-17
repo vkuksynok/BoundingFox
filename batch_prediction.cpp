@@ -78,18 +78,38 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
     if (!results.open(QIODevice::ReadWrite))
         throw std::runtime_error(results.errorString().toStdString());
     QStringList args { "-B", script, "--batch", "--conf", QString::number(confidence, 'f', 2) };
+    const bool append = video && !video->appendTo.isEmpty();
+    const bool manual = video && !video->autolabel;
+    if (manual && !append)
+        throw std::runtime_error("Select an existing project for manual import.");
     std::unique_ptr<QTemporaryDir> stage;
     if (video) {
         const QFileInfo target(video->directory);
-        if (target.exists() || target.isSymLink() || !target.dir().exists())
+        if (!append && (target.exists() || target.isSymLink() || !target.dir().exists()))
             throw std::runtime_error("Choose a new project directory inside an existing folder.");
-        stage = std::make_unique<QTemporaryDir>(target.dir().absoluteFilePath(".video-import-XXXXXX"));
+        QDir parent = target.dir();
+        if (append) {
+            Dataset existing(video->appendTo);
+            parent = QDir(existing.videoStagingFolder());
+            QFile known(job.filePath("videos.txt"));
+            if (!known.open(QIODevice::WriteOnly))
+                throw std::runtime_error(known.errorString().toStdString());
+            for (const auto &source : existing.videos()) {
+                const auto line = source.digest.toLatin1() + '\n';
+                if (known.write(line) != line.size())
+                    throw std::runtime_error(known.errorString().toStdString());
+            }
+            args << "--exclude-videos" << known.fileName();
+            if (manual)
+                args << "--frames-only";
+        }
+        stage = std::make_unique<QTemporaryDir>(parent.absoluteFilePath(".video-import-XXXXXX"));
         if (!stage->isValid() || !QFile::copy(":/video_frames.py", job.filePath("video_frames.py")))
             throw std::runtime_error("Cannot prepare video import. Check folder permissions.");
         args << "--video" << video->source << "--frames" << stage->path() << "--step" << QString::number(video->step)
              << "--threshold" << QString::number(video->threshold);
     }
-    args << checkpoint << manifest << results.fileName();
+    args << (manual ? QString("-") : checkpoint) << manifest << results.fileName();
     QProcess process;
     const auto log = job.filePath("python.log");
     process.setProcessChannelMode(QProcess::MergedChannels);
@@ -100,10 +120,12 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
 
     std::unique_ptr<Dataset> project;
     QMap<int, int> mapping;
-    QString status = "Loading model";
+    QString status = video ? "Checking video" : "Loading model";
     auto count = [&] { return project ? processed : decoded; };
     const auto consume = [&](const QJsonObject &record) {
         if (!project) {
+            if (append && record.value("duplicate").toBool())
+                throw std::runtime_error("This video is already in the project.");
             if (video && record.contains("extracting")) {
                 const auto counts = record.value("extracting").toObject();
                 decoded = counts.value("decoded").toInt();
@@ -114,7 +136,7 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
             }
             const auto classes = record.value("classes").toArray();
             modelDigest = record.value("digest").toString();
-            if (classes.isEmpty() || modelDigest.isEmpty())
+            if (!manual && (classes.isEmpty() || modelDigest.isEmpty()))
                 throw std::runtime_error("Model did not provide a class list.");
             if (video) {
                 const auto counts = record.value("video").toObject();
@@ -124,15 +146,36 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
                 const int frames = counts.value("saved").toInt();
                 if (frames <= 0 || frames > decoded || scenes <= 0 || scenes > frames)
                     throw std::runtime_error("Invalid video extraction result.");
-                projectPath = Dataset::publishVideo(*stage, video->directory, frames, progress);
-                if (projectPath.isEmpty())
-                    return false;
-                project = std::make_unique<Dataset>(projectPath);
-                snapshot = project->images();
-                for (const auto &value : classes) {
-                    const int id = value.toObject().value("id").toInt();
-                    mapping.insert(id, id);
+                if (append) {
+                    if (!manual) {
+                        if (!mapClasses)
+                            throw std::runtime_error("Select a model class mapping for the open project.");
+                        mapping = mapClasses(classes);
+                        if (mapping.isEmpty())
+                            return false;
+                        if (std::none_of(mapping.cbegin(), mapping.cend(), [](int id) { return id >= 0; }))
+                            throw std::runtime_error("All model classes are skipped. Edit the class mapping or add the "
+                                                     "video without autolabeling.");
+                    }
+                    project = std::make_unique<Dataset>(video->appendTo);
+                    videoId = project->appendVideo(*stage, frames, progress);
+                    if (!videoId)
+                        return false;
+                    projectPath = video->appendTo;
+                } else {
+                    projectPath = Dataset::publishVideo(*stage, video->directory, frames, progress);
+                    if (projectPath.isEmpty())
+                        return false;
+                    project = std::make_unique<Dataset>(projectPath);
+                    videoId = 1;
+                    for (const auto &value : classes) {
+                        const int id = value.toObject().value("id").toInt();
+                        mapping.insert(id, id);
+                    }
                 }
+                snapshot = project->images(false, false, videoId);
+                if (manual)
+                    return true;
             } else {
                 mapping = mapClasses(classes);
                 if (std::none_of(mapping.cbegin(), mapping.cend(), [](int id) { return id >= 0; }))
@@ -229,7 +272,7 @@ void BatchPrediction::run(const QString &python, const QString &checkpoint, doub
             throw std::runtime_error(
                 ("Model or video processing failed.\n" + QString::fromUtf8(details.readAll())).toStdString());
         }
-        if (!project || processed != snapshot.size())
+        if (!project || (!manual && processed != snapshot.size()))
             throw std::runtime_error("Model stopped before returning all image results.");
     } catch (...) {
         stop();

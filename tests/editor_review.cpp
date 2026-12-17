@@ -15,6 +15,11 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QTimer>
+#include <QGraphicsView>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QTableWidget>
+#include <QToolButton>
 #include <QJsonDocument>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -28,18 +33,355 @@ void check(bool ok, const char *reason)
         throw std::runtime_error(reason);
 }
 
+void configureQuickClasses(QMainWindow &win, const QVector<int> &ids, bool save = true)
+{
+    auto *edit = win.findChild<QToolButton *>("editQuickClasses");
+    check(edit && edit->isEnabled() && edit->text() == "Edit…", "quick class editor missing or oversized");
+    bool configured = false;
+    QTimer::singleShot(0, [&] {
+        auto *dialog = QApplication::activeModalWidget();
+        auto *count = dialog->findChild<QComboBox *>("quickClassCount");
+        count->setCurrentIndex(count->findData(int(ids.size())));
+        for (int i = 0; i < ids.size(); ++i) {
+            auto *choice = dialog->findChild<QComboBox *>(QString("quickClassChoice%1").arg(i + 1));
+            choice->setCurrentIndex(choice->findData(ids[i]));
+        }
+        configured = count->currentData().toInt() == ids.size();
+        dialog->findChild<QDialogButtonBox *>()
+            ->button(save ? QDialogButtonBox::Save : QDialogButtonBox::Cancel)
+            ->click();
+    });
+    edit->click();
+    check(configured, "quick class count not available");
+    win.activateWindow();
+    QTest::qWait(30);
+}
+
+void exerciseDrawingGuides(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("guides.sqlite");
+    check(Dataset::create(path, yaml), "guide fixture");
+    auto win = createEditor(path);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(50);
+    auto *canvas = win->findChild<QGraphicsView *>();
+    auto *view = canvas->viewport();
+    check(view->hasMouseTracking(), "guides need mouse tracking before the first click");
+    canvas->resetTransform();
+    canvas->scale(2.25, 2.25);
+    QCoreApplication::processEvents();
+
+    const auto capture = [&] { return view->grab().toImage(); };
+    const auto hover = [&](QPointF p) {
+        // Avoid platform cursor warping and integer screen coordinates in high-DPI tests.
+        QMouseEvent move(QEvent::MouseMove, p, view->mapToGlobal(p.toPoint()), Qt::NoButton,
+                         Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(view, &move);
+    };
+    const auto sample = [](const QImage &image, QPointF p) {
+        const auto pixel = p * image.devicePixelRatio();
+        return image.pixelColor(int(pixel.x()), int(pixel.y()));
+    };
+    const auto onGuide = [&](const QImage &image, QPointF p) {
+        const auto color = sample(image, p);
+        return color.blue() > color.red() + 40;
+    };
+    const auto checkGuides = [&](QPointF p) {
+        const auto image = capture();
+        const QRectF bounds = canvas->viewportTransform().mapRect(QRectF(0, 0, 160, 100))
+                                  .intersected(QRectF(view->rect()));
+        check(onGuide(image, {bounds.left() + 4, p.y()}) && onGuide(image, {bounds.right() - 4, p.y()}),
+              "horizontal guide did not reach both visible edges");
+        check(onGuide(image, {p.x(), bounds.top() + 4}) && onGuide(image, {p.x(), bounds.bottom() - 4}),
+              "vertical guide did not reach both visible edges");
+    };
+
+    const QPointF first = canvas->mapFromScene(QPointF(40, 35)) + QPointF(0.5, 0.5);
+    const auto plain = capture();
+    QTest::keyClick(win.get(), Qt::Key_B);
+    hover(first);
+    checkGuides(first);
+    const auto overlay = capture();
+    check(sample(overlay, {first.x(), 2}) == sample(plain, {first.x(), 2}) &&
+              sample(overlay, {2, first.y()}) == sample(plain, {2, first.y()}), "guides spilled into margins");
+    hover(QPoint(3, 3));
+    check(capture() == plain, "guides visible outside the image");
+
+    const QPoint second = view->rect().center();
+    hover(second);
+    checkGuides(second);
+    QTest::keyClick(win.get(), Qt::Key_B);
+    check(capture() == plain, "guides still visible in selection mode");
+    QTest::keyClick(win.get(), Qt::Key_B);
+    checkGuides(second);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(view, &leave);
+    check(capture() == plain, "guides still visible after leaving the viewport");
+
+    QWheelEvent wheel(second, view->mapToGlobal(second), {}, QPoint(0, 120), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(view, &wheel);
+    canvas->scale(4, 4);
+    QCoreApplication::processEvents();
+    const QPoint start = view->rect().center() - QPoint(30, 25);
+    hover(start);
+    checkGuides(start);
+    const auto beforePan = canvas->mapToScene(start);
+    QTest::mousePress(view, Qt::MiddleButton, Qt::NoModifier, start);
+    check(!onGuide(capture(), start + QPoint(15, 0)), "guides visible while panning");
+    const auto corner = start + QPoint(17, 13);
+    QTest::mouseRelease(view, Qt::MiddleButton, Qt::NoModifier, corner);
+    check(canvas->mapToScene(start) != beforePan, "middle-drag did not move the image");
+    checkGuides(corner);
+    check(Dataset(path).images().first().boxes.isEmpty(), "hover or pan created an annotation");
+
+    const auto anchor = canvas->mapToScene(corner);
+    const auto end = corner + QPoint(90, 72);
+    QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, corner);
+    QTest::mouseMove(view, end);
+    checkGuides(end);
+    QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, end);
+    const auto boxes = Dataset(path).images().first().boxes;
+    check(boxes.size() == 1 && boxes.first().rect == QRectF(anchor, canvas->mapToScene(end)),
+          "saved corners do not match the guide positions");
+}
+
+void exerciseQuickClasses(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("quick.sqlite");
+    check(Dataset::create(path, yaml), "quick classes fixture");
+    Dataset project(path);
+    project.ensureClasses({ "bird", "deer", "black & white", "fox" });
+    auto win = createEditor(path);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(50);
+    const auto button = [&](int slot) { return win->findChild<QToolButton *>(QString("quickClass%1").arg(slot)); };
+    auto *category = win->findChild<QComboBox *>("selectedClass");
+    auto *canvas = win->findChild<QGraphicsView *>();
+    check(button(1)->isChecked() && button(4)->isVisible(), "default quick classes missing");
+    QTest::keyClick(win.get(), Qt::Key_4);
+    check(category->currentText() == "deer" && button(4)->isChecked(), "default key 4");
+    configureQuickClasses(*win, { 5, 0, 4 });
+    check(button(1)->text().contains("fox") && button(2)->text().contains("cat") && button(3)->isVisible()
+              && !button(4)->isVisible(),
+          "custom quick class order");
+    configureQuickClasses(*win, { 3 }, false);
+    check(button(3)->isVisible() && button(1)->text().contains("fox"), "cancel changed quick classes");
+    QTest::keyClick(win.get(), Qt::Key_1);
+    check(category->currentData().toInt() == 5 && button(1)->isChecked(), "mapped key 1");
+    QTest::keyClick(win.get(), Qt::Key_4);
+    check(category->currentData().toInt() == 5, "hidden quick key still active");
+    QTest::keyClick(win.get(), Qt::Key_B);
+    const auto start = canvas->mapFromScene(QPointF(15, 20));
+    const auto end = canvas->mapFromScene(QPointF(30, 45));
+    QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(canvas->viewport(), end);
+    QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    button(2)->click();
+    check(category->currentData().toInt() == 0 && project.images().first().boxes.first().category == 5,
+          "changing draw class altered the last box");
+    QTest::keyClick(win.get(), Qt::Key_B);
+    QTest::keyClick(win.get(), Qt::Key_3);
+    check(project.images().first().boxes.first().category == 4, "quick reclassification failed");
+    QTest::keyClick(win.get(), Qt::Key_Z, Qt::ControlModifier);
+    check(project.images().first().boxes.first().category == 5 && button(1)->isChecked(), "undo did not sync buttons");
+    configureQuickClasses(*win, { 4, 5 });
+    check(!button(3)->isVisible() && button(2)->text().contains("fox"), "swapping quick keys");
+    win.reset();
+    win = createEditor(path);
+    win->show();
+    check(button(1)->text().contains("black & white") && button(2)->text().contains("fox") && !button(3)->isVisible(),
+          "quick classes lost on reopen");
+    configureQuickClasses(*win, { 3 });
+    check(button(1)->isVisible() && !button(2)->isVisible(), "single class panel");
+    win.reset();
+    win = createEditor(path);
+    win->show();
+    check(button(1)->text().contains("deer") && !button(2)->isVisible(), "single class lost on reopen");
+    win.reset();
+    const auto names = project.classes();
+    auto remaining = names;
+    remaining.remove(3);
+    project.updateClasses(names, remaining);
+    win = createEditor(path);
+    win->show();
+    check(button(1)->text().contains("cat") && button(4)->isVisible(), "deleted class retained in quick panel");
+}
+
+void exerciseClasses(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("manual.sqlite");
+    check(Dataset::create(path, yaml), "class fixture");
+    Dataset project(path);
+    auto image = project.images().first();
+    image.boxes.append({ 0, QRectF(8, 8, 20, 20), "manual" });
+    project.save(image);
+    auto win = createEditor(path);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(80);
+    auto *category = win->findChild<QComboBox *>("selectedClass");
+    auto *plus = win->findChild<QToolButton *>("addClass");
+    auto *boxes = win->findChild<QListWidget *>("boxList");
+    auto *canvas = win->findChild<QGraphicsView *>();
+    check(category && plus && boxes && canvas, "manual tools missing");
+    auto *quick = win->findChild<QToolButton *>("quickClass1");
+    check(quick->text().contains("cat"), "another project's shortcuts leaked into this project");
+    boxes->setCurrentRow(0);
+
+    bool validation = false;
+    QTimer::singleShot(0, [&] {
+        auto *dialog = QApplication::activeModalWidget();
+        auto *field = dialog->findChild<QLineEdit *>("className");
+        auto *ok = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+        field->setText("  ");
+        const bool blank = !ok->isEnabled();
+        field->setText(" CAT ");
+        validation = blank && !ok->isEnabled();
+        field->setText("  Fox  ");
+        ok->click();
+    });
+    plus->click();
+    check(validation && category->currentText() == "Fox" && category->currentData().toInt() == 2,
+          "quick add validation or selection failed");
+    check(boxes->currentRow() == -1, "old box still selected");
+    configureQuickClasses(*win, {2, 0});
+    const auto start = canvas->mapFromScene(QPointF(55, 25));
+    const auto end = canvas->mapFromScene(QPointF(85, 55));
+    QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(canvas->viewport(), end);
+    QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    const auto drawn = project.images().first().boxes;
+    check(drawn.size() == 2 && drawn[0].category == 0 && drawn[1].category == 2 && drawn[1].origin == "manual",
+          "adding a class relabeled a selection or failed to start drawing");
+
+    QAction *manager = nullptr;
+    for (auto *action : win->actions())
+        if (action->text().startsWith("Manage Classes"))
+            manager = action;
+    check(manager, "class manager action missing");
+    bool usage = false;
+    QTimer::singleShot(0, [&] {
+        auto *dialog = QApplication::activeModalWidget();
+        auto *table = dialog->findChild<QTableWidget *>("projectClasses");
+        QPushButton *rename = nullptr;
+        for (auto *button : dialog->findChildren<QPushButton *>()) {
+            if (button->text() == "Delete")
+                usage = !button->isEnabled() && table->item(2, 2)->text() == "1";
+            if (button->text().startsWith("Rename"))
+                rename = button;
+        }
+        QTimer::singleShot(0, [] {
+            auto *editor = QApplication::activeModalWidget();
+            editor->findChild<QLineEdit *>("className")->setText("Red fox");
+            editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        });
+        rename->click();
+        dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+    });
+    manager->trigger();
+    check(usage && category->currentText() == "Red fox" && boxes->item(1)->text().startsWith("Red fox"),
+          "usage count, protection or rename failed");
+    check(Dataset(path).classes().value(2) == "Red fox", "rename not persisted");
+    check(quick->text().contains("Red fox"), "renamed class was not refreshed in quick panel");
+    QTemporaryDir exports;
+    check(exports.isValid(), "export folder");
+    const auto out = exports.filePath("manual-export");
+    project.exportTo(out);
+    QFile labels(out + "/labels/train/0.txt");
+    check(labels.open(QIODevice::ReadOnly) && labels.readAll().contains("\n2 "),
+          "manual class missing from YOLO export");
+    win.reset();
+
+    const auto original = project.classes();
+    auto withoutFox = original;
+    withoutFox.remove(2);
+    bool rejected = false;
+    try {
+        project.updateClasses(original, withoutFox);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    check(rejected && project.classes() == original, "deleting a used class was allowed");
+    auto pending = project.images().at(1);
+    project.addSuggestions(pending.id, pending.size, { { 2, QRectF(1, 1, 6, 6), "pending", "test-key", 0.81 } });
+    project.setImageRemoved(pending.id, true);
+    auto stale = project.images().first();
+    win = createEditor(path);
+    win->show();
+    manager = nullptr;
+    for (auto *action : win->actions())
+        if (action->text().startsWith("Manage Classes"))
+            manager = action;
+    check(manager, "class manager not restored");
+    const auto stageMerge = [] {
+        auto *dialog = QApplication::activeModalWidget();
+        auto *table = dialog->findChild<QTableWidget *>("projectClasses");
+        table->setCurrentCell(2, 1);
+        for (auto *button : dialog->findChildren<QPushButton *>()) {
+            if (button->text().startsWith("Merge into")) {
+                QTimer::singleShot(0, [] {
+                    auto *editor = QApplication::activeModalWidget();
+                    auto *target = editor->findChild<QComboBox *>("mergeTarget");
+                    target->setCurrentIndex(target->findData(1));
+                    editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+                });
+                button->click();
+                break;
+            }
+        }
+        return dialog->findChild<QDialogButtonBox *>();
+    };
+    QTimer::singleShot(0, [&] { stageMerge()->button(QDialogButtonBox::Cancel)->click(); });
+    manager->trigger();
+    check(project.classes() == original && project.images().first().boxes[1].category == 2, "cancel committed merge");
+    QTimer::singleShot(0, [&] {
+        auto *buttons = stageMerge();
+        QTimer::singleShot(0, [] {
+            auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (confirm)
+                confirm->button(QMessageBox::Save)->click();
+        });
+        buttons->button(QDialogButtonBox::Save)->click();
+    });
+    manager->trigger();
+    check(project.classes() == withoutFox && win->findChild<QComboBox *>("selectedClass")->count() == 2,
+          "merge did not update class list");
+    check(win->findChild<QToolButton *>("quickClass1")->text().contains("dog"), "merged shortcut not redirected");
+    win.reset();
+    auto merged = Dataset(path).images(true, true);
+    check(merged[0].boxes[1].category == 1 && merged[0].boxes[1].rect == drawn[1].rect && merged[1].removed
+              && merged[1].boxes[0].category == 1 && merged[1].boxes[0].origin == "pending"
+              && merged[1].boxes[0].confidence == 0.81,
+          "merge lost a box, state, or confidence");
+    rejected = false;
+    try {
+        project.save(stale);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    check(rejected, "stale frame overwrote a class merge");
+    const int unused = project.ensureClasses({"unused"}).first();
+    check(unused > 2, "reused a deleted ID");
+    project.updateClasses(project.classes(), withoutFox);
+    check(project.classes() == withoutFox, "unused class was not deleted");
+}
+
 void exerciseVideo(const QStringList &args)
 {
     QSettings settings;
     settings.setValue("python", args[1]);
     settings.setValue("checkpoint", args[2]);
     settings.setValue("video/step", 3);
-    const QFileInfo video(args[3]);
+    QFileInfo video(args[3]);
     const auto source = video.dir().filePath(video.completeBaseName() + "-frames");
     auto window = createEditor();
     window->show();
     QTimer driver;
     bool opened = false, requested = false, previewed = false, accepted = false, completed = false, overview = false;
+    bool appended = false;
     QObject::connect(&driver, &QTimer::timeout, window.get(), [&] {
         auto *modal = QApplication::activeModalWidget();
         if (!modal || qobject_cast<QProgressDialog *>(modal))
@@ -62,6 +404,9 @@ void exerciseVideo(const QStringList &args)
         } else if (title == "Import video and autolabel" && previewed && !accepted) {
             accepted = true;
             modal->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        } else if (title == "Add video to project") {
+            modal->findChild<QDoubleSpinBox *>()->setValue(0.4);
+            modal->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
         } else if (title == "Dataset overview") {
             overview = true;
             modal->close();
@@ -73,6 +418,8 @@ void exerciseVideo(const QStringList &args)
             qInfo("%s", qPrintable(message->text()));
             if (title == "Video project")
                 completed = true;
+            if (title == "Video added")
+                appended = true;
             message->accept();
         }
     });
@@ -93,7 +440,54 @@ void exerciseVideo(const QStringList &args)
     auto *queue = window->findChild<QListView *>("imageQueue");
     check(queue && queue->model()->rowCount() == 8 && queue->currentIndex().row() == 1, "Nearby frame out of order");
     check(Dataset(source + "/project.sqlite").images().last().frame == 1, "Nearby frame not persisted");
+    video.setFile(args[4]);
+    opened = false;
+    trigger("Add Video");
+    auto *videos = window->findChild<QComboBox *>("videoFilter");
+    check(appended && videos && videos->count() == 3 && videos->isVisible(), "Missing video selector");
+    auto *model = queue->model();
+    check(model->rowCount() == 14 && queue->currentIndex().row() == 10
+              && model->index(0, 0).data(ImageQueueModel::HeaderVideo).toInt() == 1
+              && model->index(9, 0).data(ImageQueueModel::HeaderVideo).toInt() == 2,
+          "Appended group or selected frame lost");
+    const auto toggle = [&](int row) {
+        const auto header = model->index(row, 0);
+        queue->scrollTo(header);
+        QApplication::processEvents();
+        QTest::mouseClick(queue->viewport(), Qt::LeftButton, Qt::NoModifier, queue->visualRect(header).center());
+    };
+    toggle(0);
+    check(model->rowCount() == 6 && queue->currentIndex().row() == 2, "Collapse did not keep current frame");
+    toggle(1);
+    check(model->rowCount() == 2 && !queue->currentIndex().isValid(), "Collapsed headers became frames");
+    toggle(0);
+    check(model->rowCount() == 10 && queue->currentIndex().row() == 1, "Cannot reopen a collapsed group");
+    videos->setCurrentIndex(videos->findData(2));
+    check(model->rowCount() == 4 && queue->currentIndex().row() == 0, "Individual video selection failed");
+    trigger("Nearby video");
+    const auto addedFrame = Dataset(source + "/project.sqlite").images().last();
+    check(addedFrame.frame == 1 && addedFrame.videoId == 2 && model->rowCount() == 5, "Wrong video in nearby frames");
+    videos->setCurrentIndex(0);
+    check(model->rowCount() == 10, "Collapsed group state lost");
+    toggle(9);
+    check(model->rowCount() == 15, "Second group did not expand");
+    window->activateWindow();
+    queue->setFocus();
+    QTest::qWait(50);
+    queue->setCurrentIndex(model->index(8,0));
+    check(queue->currentIndex().row()==8,"Unable to select last frame of the first group");
+    QTest::keyClick(window.get(),Qt::Key_D);
+    check(queue->currentIndex().row()==10,"Navigation stopped on a header");
+    QTest::keyClick(window.get(),Qt::Key_A);
+    check(queue->currentIndex().row()==8,"Reverse navigation stopped on a header");
+    toggle(0);
+    window->close();
     driver.stop();
+    window.reset();
+    window=createEditor(source+"/project.sqlite");
+    window->show();
+    queue=window->findChild<QListView *>("imageQueue");
+    check(queue->model()->rowCount()==7,"Reopening forgot collapsed groups");
 }
 
 void hold(QWidget *window, Qt::Key key)
@@ -118,7 +512,7 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
     QSettings().setValue("migrated", true);
     try {
-        if (argc == 4) {
+        if (argc == 5) {
             exerciseVideo(app.arguments());
             return 0;
         }
@@ -132,6 +526,9 @@ int main(int argc, char **argv)
         frame.fill(Qt::gray);
         for (int i = 0; i < 9; i++)
             check(frame.save(dir.filePath(QString("images/train/%1.png").arg(i))), "fixture image");
+        exerciseDrawingGuides(dir, yaml.fileName());
+        exerciseQuickClasses(dir, yaml.fileName());
+        exerciseClasses(dir, yaml.fileName());
         const auto db = dir.filePath("review.sqlite");
         check(Dataset::create(db, yaml.fileName()), "import failed");
         Dataset project(db);

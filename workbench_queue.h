@@ -10,6 +10,7 @@
 
 class ImageQueueModel final : public QAbstractListModel {
 public:
+    enum Role { HeaderVideo = Qt::UserRole + 1, GroupExpanded, GroupCount };
     enum Filter {
         All,
         Pending,
@@ -31,17 +32,27 @@ public:
     }
     int rowCount(const QModelIndex &parent = { }) const override;
     QVariant data(const QModelIndex &index, int role) const override;
+    Qt::ItemFlags flags(const QModelIndex &index) const override;
     void rebuild(Filter filter);
     void updateImage(int imageRow, bool keepEditing = false);
     QModelIndex nearest(int imageRow) const;
     int totalImages() const { return total; }
+    int visibleImages() const { return int(visible.size()) - headerCount; }
+    int selectedVideo = -1;
+    QSet<int> collapsed;
+    QMap<int, QString> groupNames;
     double confidenceLimit = 0.5;
     QSet<int> duplicateIds;
     const QSet<int> &pendingImageRows() const { return pendingRows; }
 
 private:
     const QVector<Image> &images;
+    // Nonnegative entries are image rows. A header for recording N is encoded as -1-N.
     QVector<int> visible;
+    QMap<int, int> groupCounts;
+    QMap<int, int> groupTotals;
+    int headerCount = 0;
+    bool grouped() const { return selectedVideo < 0 && groupNames.size() > 1; }
     QSet<int> pendingRows;
     QSet<int> representatives;
     Filter filter = All;

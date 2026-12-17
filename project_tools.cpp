@@ -54,7 +54,12 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
     form->addRow(remap);
     auto *val = new QSpinBox(&dialog);
     auto *test = new QSpinBox(&dialog);
-    const bool video = !project.videoSource().isEmpty();
+    const auto sources = project.videos();
+    const bool video = !sources.isEmpty();
+    auto *byVideo = new QCheckBox("Keep each video in a single split", &dialog);
+    auto *splitHint = new QLabel(&dialog);
+    byVideo->setVisible(sources.size() > 1);
+    splitHint->setVisible(video);
     if (video) {
         auto *split = new QHBoxLayout;
         for (auto *spin : { val, test }) {
@@ -63,12 +68,14 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
             split->addWidget(new QLabel(spin == val ? "Validation" : "Test"));
             split->addWidget(spin);
         }
-        form->addRow("By whole scenes", split);
+        form->addRow("Video frames", split);
+        if (sources.size() > 1)
+            form->addRow(byVideo);
         ExportOptions suggested;
         suggested.validation = 20;
         if (project.plan(suggested).errors.isEmpty())
             val->setValue(20);
-        form->addRow(new QLabel("Shares use labeled scenes in timeline order. The rest go to training."));
+        form->addRow(splitHint);
     } else {
         val->hide();
         test->hide();
@@ -94,6 +101,10 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
         result.options = { review->isChecked(),    training->isChecked() || verify->isChecked(),
                            conflicts->isChecked(), remap->isChecked(),
                            val->value(),           test->value() };
+        result.options.splitByVideo = byVideo->isChecked();
+        splitHint->setText(byVideo->isChecked()
+                               ? "Shares use whole labeled videos in import order."
+                               : "Shares use labeled scenes in timeline order. The rest go to training.");
         try {
             const auto plan = project.plan(result.options);
             summary->setPlainText(plan.summary());
@@ -104,7 +115,7 @@ std::optional<ExportRequest> chooseExport(QWidget *owner, const Dataset &project
         }
         enable();
     };
-    for (auto *box : { review, training, conflicts, remap, verify })
+    for (auto *box : { review, training, conflicts, remap, verify, byVideo })
         QObject::connect(box, &QCheckBox::toggled, &dialog, update);
     for (auto *spin : { val, test })
         QObject::connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), &dialog, update);
@@ -127,7 +138,7 @@ void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image>
     const auto names = project.classes();
     QMap<int, int> annotations, pending, manual;
     QMap<int, QSet<int>> frames;
-    QSet<int> scenes;
+    QSet<QPair<int, int>> scenes;
     int active = 0, reviewed = 0, failures = 0, noBoxes = 0, unprocessed = 0, issues = 0;
     for (const auto &image : images) {
         if (image.removed)
@@ -139,7 +150,7 @@ void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image>
         unprocessed += image.inference.isEmpty();
         issues += !image.issues.isEmpty();
         if (image.scene)
-            scenes.insert(image.scene);
+            scenes.insert(image.sceneKey());
         for (const auto &box : image.boxes) {
             if (box.origin == "pending")
                 ++pending[box.category];
@@ -150,15 +161,17 @@ void showStatistics(QWidget *owner, const Dataset &project, const QVector<Image>
             frames[box.category].insert(image.id);
         }
     }
-    layout->addWidget(new QLabel(QString("%1 images   ·   %2 scenes   ·   %3 reviewed   ·   %4 with label issues\n"
-                                         "%5 not run   ·   %6 without matching detections   ·   %7 inference errors")
-                                     .arg(active)
-                                     .arg(scenes.size())
-                                     .arg(reviewed)
-                                     .arg(issues)
-                                     .arg(unprocessed)
-                                     .arg(noBoxes)
-                                     .arg(failures)));
+    layout->addWidget(
+        new QLabel(QString("%1 images   ·   %2 scenes   ·   %3 reviewed   ·   %4 with label issues   ·   %8 videos\n"
+                           "%5 not run   ·   %6 without matching detections   ·   %7 inference errors")
+                       .arg(active)
+                       .arg(scenes.size())
+                       .arg(reviewed)
+                       .arg(issues)
+                       .arg(unprocessed)
+                       .arg(noBoxes)
+                       .arg(failures)
+                       .arg(project.videos().size())));
     auto *table = new QTableWidget(names.size(), 5);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setHorizontalHeaderLabels({ "Class", "Images", "Annotations", "Manual", "Pending" });

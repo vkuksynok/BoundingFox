@@ -10,6 +10,8 @@ struct VideoImport {
     QString directory;
     int step = 30;
     int threshold = 20;
+    QString appendTo;
+    bool autolabel = true;
 };
 
 struct BatchPrediction {
@@ -26,6 +28,7 @@ struct BatchPrediction {
     int decoded = 0;
     int reported = 0;
     int scenes = 0;
+    int videoId = 0;
     bool resume = false;
     int reused = 0;
     QString modelDigest;

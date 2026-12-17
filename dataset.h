@@ -44,6 +44,14 @@ struct Image {
     QString runKey;
     int scene = 0;
     int frame = -1;
+    int videoId = 0; // Zero denotes an image imported without a source recording.
+    QPair<int, int> sceneKey() const { return {videoId, scene}; }
+};
+
+struct VideoSource {
+    QString path;
+    QString digest;
+    QString folder;
 };
 
 struct ExportOptions {
@@ -54,6 +62,7 @@ struct ExportOptions {
     int validation = 0;
     int test = 0;
     QString verifyPython;
+    bool splitByVideo = false;
 };
 
 struct ExportPlan {
@@ -79,8 +88,11 @@ public:
                        bool uprightLabels = false);
     static QString publishVideo(QTemporaryDir &stage, const QString &directory, int frameCount,
                                 const Progress &progress = { });
-    QVector<Image> images(bool includeSuggestions = true, bool includeRemoved = false) const;
+    QVector<Image> images(bool includeSuggestions = true, bool includeRemoved = false, int videoId = -1) const;
     QMap<int, QString> classes() const;
+    qint64 nextClassId() const;
+    void updateClasses(const QMap<int, QString> &original, const QMap<int, QString> &names,
+                       const QMap<int, int> &merges = {});
     QVector<int> ensureClasses(const QStringList &names);
     void save(Image &image);
     void setImageRemoved(int id, bool removed, int revision = -1);
@@ -91,13 +103,17 @@ public:
     QString exportTo(const QString &destination, const Progress &progress = { }, const ExportOptions &options = { });
     bool relocate(const QString &root, const Progress &progress = { }, bool trustLegacyFiles = false);
     QString root() const;
-    QString videoSource() const;
-    QString videoHash() const;
-    int addFrame(const QString &file, int scene, int frame);
+    QMap<int, VideoSource> videos() const;
+    QString videoSource(int videoId = 1) const;
+    QString videoHash(int videoId = 1) const;
+    QString videoStagingFolder() const;
+    int appendVideo(QTemporaryDir &stage, int frameCount, const Progress &progress = {});
+    int addFrame(const QString &file, int scene, int frame, int videoId = 1);
     QStringList notices() const;
 
 private:
     Dataset(const QString &database, bool initialize);
     bool importYaml(const QString &filename, const Progress &progress, bool uprightLabels);
+    QString videoRoot() const;
     QSqlDatabase db;
 };

@@ -18,7 +18,9 @@ int main(int argc, char **argv)
         if (args.size() >= 4 && args[1] == "--export") {
             ExportOptions options;
             for (int i = 4; i < args.size(); ++i) {
-                if (args[i] == "--remap")
+                if (args[i] == "--by-video")
+                    options.splitByVideo = true;
+                else if (args[i] == "--remap")
                     options.remapIds = true;
                 else if (args[i] == "--reviewed")
                     options.reviewedOnly = true;

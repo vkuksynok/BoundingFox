@@ -66,6 +66,29 @@ with tempfile.TemporaryDirectory() as directory:
     with closing(sqlite3.connect(backups[0])) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
 
+    # A video project created before multi-video support stores a single path/hash.
+    old_video = root / "single-video.sqlite"
+    with closing(sqlite3.connect(project)) as current, closing(sqlite3.connect(old_video)) as db, db:
+        current.backup(db)
+        db.execute("DROP INDEX video_frame")
+        db.execute("ALTER TABLE images DROP COLUMN video_id")
+        db.execute("DROP TABLE videos")
+        db.execute("UPDATE images SET scene=1,frame=id-1,reviewed=1")
+        db.execute("INSERT INTO metadata VALUES ('video','old.mp4'),('videoHash','abc')")
+        db.execute("PRAGMA user_version = 4")
+        before_images = db.execute("SELECT id,source,relative,revision,reviewed,frame FROM images ORDER BY id").fetchall()
+        before_boxes = db.execute("SELECT * FROM boxes ORDER BY id").fetchall()
+    run("--export", old_video, root / "upgraded-export")
+    with closing(sqlite3.connect(old_video)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("SELECT * FROM videos").fetchall() == [(1, 'old.mp4', 'abc', 'images/train')]
+        assert db.execute("SELECT DISTINCT video_id FROM images").fetchall() == [(1,)]
+        assert db.execute("SELECT id,source,relative,revision,reviewed,frame FROM images ORDER BY id").fetchall() == before_images
+        assert db.execute("SELECT * FROM boxes ORDER BY id").fetchall() == before_boxes
+    with closing(sqlite3.connect(next(root.glob("single-video.sqlite.pre-BoundingFox-*.sqlite")))) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("SELECT * FROM boxes ORDER BY id").fetchall() == before_boxes
+
     output = root / "export"
     summary = run("--export", project, str(output) + "/")
     assert "train included = 2" in summary

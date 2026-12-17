@@ -128,6 +128,111 @@ int main(int argc, char **argv)
         resume.snapshot = Dataset(after.projectPath).images();
         resume.run(python, model, 0.4, proceed, [](const QJsonArray &) { return QMap<int, int> { { 0, 0 } }; });
         check(resume.reused == 1 && resume.processed == 6 && resume.added == 2, "Interrupted run didn't resume");
+
+        const auto firstVideo = project.images();
+        const VideoImport another { args.at(5), { }, 3, 20, batch.projectPath };
+        const auto map = [](const QJsonArray &) { return QMap<int, int> { { 0, 0 } }; };
+        BatchPrediction rolledBack;
+        rolledBack.run(
+            python, model, 0.4, [](int, const QString &stage) { return stage != "Adding video to project"; }, map,
+            &another);
+        check(rolledBack.projectPath.isEmpty() && project.videos().size() == 1
+                  && project.images().size() == firstVideo.size(),
+              "Cancelled append changed the original project");
+        BatchPrediction appended;
+        appended.run(python, model, 0.4, proceed, map, &another);
+        check(appended.videoId == 2 && appended.processed == 4 && appended.added == 3 && appended.snapshot.size() == 4,
+              "Batch must process only the appended recording");
+        Dataset reopened(batch.projectPath);
+        const auto sources = reopened.videos();
+        check(sources.size() == 2 && sources[1].digest != sources[2].digest
+                  && QFileInfo(sources[1].path).fileName() == QFileInfo(sources[2].path).fileName(),
+              "Video source identity lost after reopening");
+        const auto combined = reopened.images();
+        check(combined.size() == 12, "Unexpected combined project size");
+        for (int i = 0; i < firstVideo.size(); ++i) {
+            check(firstVideo[i].id == combined[i].id && firstVideo[i].source == combined[i].source
+                      && firstVideo[i].revision == combined[i].revision
+                      && firstVideo[i].reviewed == combined[i].reviewed
+                      && firstVideo[i].boxes.size() == combined[i].boxes.size()
+                      && firstVideo[i].digest == combined[i].digest,
+                  "Previously reviewed images changed");
+        }
+        auto newImages = reopened.images(true, false, 2);
+        check(newImages.first().frame == 0 && newImages.first().scene == 1
+                  && newImages.first().source != firstVideo.first().source
+                  && newImages.first().boxes.first().origin == "pending",
+              "Cross-video frame collision");
+        ImageQueueModel grouped(combined);
+        grouped.groupNames = { { 1, "A" }, { 2, "B" } };
+        grouped.rebuild(ImageQueueModel::Scenes);
+        check(grouped.rowCount() == 8 && grouped.visibleImages() == 6, "Scene numbers collided across videos");
+        grouped.collapsed.insert(1);
+        grouped.rebuild(ImageQueueModel::All);
+        check(grouped.visibleImages() == 4 && grouped.nearest(0).data(Qt::UserRole).toInt() == 8,
+              "Collapsed group still visible");
+        grouped.selectedVideo = 1;
+        grouped.rebuild(ImageQueueModel::All);
+        check(grouped.rowCount() == 8 && grouped.index(1).data(Qt::UserRole).toInt() == 7,
+              "Single-video filter or chronological order failed");
+        grouped.selectedVideo = 2;
+        grouped.rebuild(ImageQueueModel::Unlabeled);
+        check(grouped.rowCount() == 1, "Video and annotation filters do not compose");
+        for (auto &item : newImages) {
+            for (auto &box : item.boxes)
+                box.origin = "approved";
+            item.empty = item.boxes.isEmpty();
+            item.reviewed = true;
+            reopened.save(item);
+        }
+        const auto multi = video.directory + "-multi";
+        reopened.exportTo(multi, proceed, options);
+        check(QFileInfo::exists(multi + "/images/train/s00000001_f0000000000.jpg")
+                  && QFileInfo::exists(multi + "/images/test/video-0002/s00000001_f0000000000.jpg"),
+              "Combined export lost a recording or mixed scene IDs");
+        options.splitByVideo = true;
+        options.validation = 50;
+        options.test = 0;
+        const auto whole = reopened.plan(options);
+        check(whole.errors.isEmpty() && whole.counts.value("train included") == 7
+                  && whole.counts.value("val included") == 4 && whole.splits.value(newImages.first().id) == "val",
+              "Video-based splitting mixed the recordings");
+        const int secondId = reopened.addFrame(newImages.first().source, 1, 1, 2);
+        check(secondId != id && reopened.images(true, false, 2).last().frame == 1,
+              "Nearby frame was attached to the wrong recording");
+        bool duplicateBlocked = false;
+        try {
+            BatchPrediction repeated;
+            repeated.run(python, model, 0.4, proceed, map, &another);
+        } catch (const std::runtime_error &error) {
+            duplicateBlocked = QString::fromUtf8(error.what()).contains("already in the project");
+        }
+        check(duplicateBlocked && reopened.videos().size() == 2, "Duplicate video was not detected");
+        auto manualVideo = another;
+        manualVideo.appendTo = after.projectPath;
+        manualVideo.autolabel = false;
+        BatchPrediction manual;
+        manual.run(python, { }, 0.4, proceed, { }, &manualVideo);
+        check(manual.processed == 0 && manual.snapshot.size() == 4
+                  && Dataset(after.projectPath).images(true, false, 2).first().inference.isEmpty(),
+              "Manual-only import required a model or recorded predictions");
+        const auto mixedPath = video.directory + "-mixed.sqlite";
+        check(Dataset::create(mixedPath, video.directory + "/data.yaml"), "Failed to import a still dataset");
+        auto mixedVideo = another;
+        mixedVideo.appendTo = mixedPath;
+        Dataset mixed(mixedPath);
+        const auto otherClass = mixed.ensureClasses({ "other" }).first();
+        BatchPrediction mapped;
+        mapped.run(
+            python, model, 0.4, proceed, [&](const QJsonArray &) { return QMap<int, int> { { 0, otherClass } }; },
+            &mixedVideo);
+        const auto appendedStill = mixed.images(true, false, 1);
+        check(appendedStill.size() == 4 && !appendedStill[0].boxes.isEmpty()
+                  && appendedStill[0].boxes.first().category == otherClass,
+              "Video append ignored project mapping");
+        check(appendedStill[0].source.startsWith(QFileInfo(mixedPath).absoluteFilePath() + ".media/"),
+              "Video append wrote into the imported source tree");
+        check(mixed.images().first().videoId == 0, "Original images assigned to the new recording");
     } catch (const std::exception &error) {
         qCritical("%s", error.what());
         return 1;

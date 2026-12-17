@@ -1,5 +1,7 @@
 #include "editor.h"
 #include "batch_prediction.h"
+#include "class_editor.h"
+#include "quick_classes.h"
 #include "dataset.h"
 #include "project_tools.h"
 #include <QCheckBox>
@@ -11,6 +13,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QCloseEvent>
+#include <QCursor>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -74,6 +77,7 @@ public:
         setTransformationAnchor(AnchorUnderMouse);
         setResizeAnchor(AnchorViewCenter);
         setDragMode(ScrollHandDrag);
+        viewport()->setMouseTracking(true);
     }
 
     bool showImage(const Image *image)
@@ -216,6 +220,7 @@ public:
     {
         const auto toolCursor = drawing ? Qt::CrossCursor : panning ? Qt::OpenHandCursor : Qt::ArrowCursor;
         viewport()->setCursor(middlePan ? Qt::ClosedHandCursor : toolCursor);
+        viewport()->update();
     }
 
     bool drawing = false;
@@ -225,6 +230,46 @@ public:
     std::function<void(int, QRectF)> commit;
 
 protected:
+    void drawForeground(QPainter *painter, const QRectF &exposed) override
+    {
+        QGraphicsView::drawForeground(painter, exposed);
+        if (!drawing || middlePan || !cursorPosition || frame.isEmpty())
+            return;
+
+        // Map the image edges to the viewport once. Mapping the cursor to the scene
+        // and back can put a one-pixel line on the wrong side of a rounding boundary.
+        const auto point = *cursorPosition;
+        const auto bounds = viewportTransform().mapRect(frame).intersected(QRectF(viewport()->rect()));
+        if (!bounds.contains(point))
+            return;
+        const QLineF guides[] = {
+            {bounds.left(), point.y(), bounds.right(), point.y()},
+            {point.x(), bounds.top(), point.x(), bounds.bottom()}
+        };
+        painter->save();
+        painter->resetTransform();
+        painter->setClipRect(bounds, Qt::IntersectClip);
+        painter->setRenderHint(QPainter::Antialiasing, false);
+        // A thin light line on a translucent dark outline stays visible on both backgrounds.
+        QPen pen(QColor(0, 0, 0, 120), 3, Qt::SolidLine, Qt::FlatCap);
+        pen.setCosmetic(true);
+        painter->setPen(pen);
+        painter->drawLines(guides, 2);
+        pen.setWidth(1);
+        pen.setColor(QColor(151, 240, 255, 235));
+        painter->setPen(pen);
+        painter->drawLines(guides, 2);
+        painter->restore();
+    }
+
+    void scrollContentsBy(int dx, int dy) override
+    {
+        QGraphicsView::scrollContentsBy(dx, dy);
+        // Scrolling can copy old pixels, but the guides stay under the pointer.
+        if (drawing && cursorPosition && !middlePan)
+            viewport()->update();
+    }
+
     void resizeEvent(QResizeEvent *event) override
     {
         QGraphicsView::resizeEvent(event);
@@ -246,6 +291,23 @@ protected:
 
     bool viewportEvent(QEvent *event) override
     {
+        switch (event->type()) {
+        case QEvent::Enter:
+            trackCursor(viewport()->mapFromGlobal(QCursor::pos()));
+            break;
+        case QEvent::MouseMove:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick:
+            trackCursor(mousePosition(static_cast<QMouseEvent *>(event)));
+            break;
+        case QEvent::Leave:
+        case QEvent::Hide:
+            trackCursor(std::nullopt);
+            break;
+        default:
+            break;
+        }
         if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide)
             endMiddlePan();
         return QGraphicsView::viewportEvent(event);
@@ -277,7 +339,7 @@ protected:
             event->accept();
             return;
         }
-        const auto point = mapToScene(event->pos());
+        const auto point = scenePoint(mousePosition(event));
         if (event->button() != Qt::LeftButton || frame.isEmpty() || panning) {
             QGraphicsView::mousePressEvent(event);
             return;
@@ -330,7 +392,7 @@ protected:
             QGraphicsView::mouseMoveEvent(event);
             return;
         }
-        const auto point = mapToScene(event->pos());
+        const auto point = scenePoint(mousePosition(event));
         QRectF rect;
         if (point == anchor) {
             preview->setRect(original);
@@ -374,6 +436,37 @@ protected:
     }
 
 private:
+    static QPointF mousePosition(const QMouseEvent *event)
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        return event->position();
+#else
+        return event->localPos();
+#endif
+    }
+
+    QPointF scenePoint(const QPointF &position) const
+    {
+        // mapToScene(QPoint) would round the pointer to whole logical pixels on high-DPI screens.
+        return viewportTransform().inverted().map(position);
+    }
+
+    void trackCursor(std::optional<QPointF> position)
+    {
+        if (cursorPosition == position)
+            return;
+        if (drawing && !middlePan && !frame.isEmpty()) {
+            // Only repaint the old and new guide strips during ordinary mouse motion.
+            for (const auto &p : {cursorPosition, position}) {
+                if (!p)
+                    continue;
+                viewport()->update(qRound(p->x()) - 2, 0, 5, viewport()->height());
+                viewport()->update(0, qRound(p->y()) - 2, viewport()->width(), 5);
+            }
+        }
+        cursorPosition = position;
+    }
+
     void panTo(const QPoint &position)
     {
         const QPoint delta = position - *middlePan;
@@ -415,6 +508,7 @@ private:
     }
 
     static constexpr double maxZoom = 40.0;
+    std::optional<QPointF> cursorPosition;
     std::optional<QPoint> middlePan;
     bool autoFit = true;
     QGraphicsScene graphics;
@@ -448,6 +542,14 @@ public:
         menu->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
         auto *projectMenu = menu->addMenu("Project");
         auto *editMenu = menu->addMenu("Edit");
+        auto *classesMenu = menu->addMenu("Classes");
+        addClassAction = action(classesMenu, "Add Class…", QKeySequence("Ctrl+Shift+N"), [this] { editClasses(true); });
+        addClassAction->setAutoRepeat(false);
+        addClassAction->setToolTip("Add a project class and draw new boxes with it (Ctrl+Shift+N)");
+        manageClassesAction = action(classesMenu, "Manage Classes…", {}, [this] { editClasses(false); });
+        manageClassesAction->setToolTip("View counts, rename, merge or delete project classes");
+        customizeClassesAction = action(classesMenu, "Customize Quick Classes…", {}, [this] { quickClasses->configure(); });
+        customizeClassesAction->setToolTip("Choose up to four classes for keys 1–4");
         auto *modelMenu = menu->addMenu("Model");
         action(projectMenu, "Import Dataset", QKeySequence("Ctrl+I"), [this] {
             const auto yaml = QFileDialog::getOpenFileName(this, "Open dataset YAML", { }, "YAML (*.yaml *.yml)");
@@ -463,6 +565,8 @@ public:
                 importDataset(yaml, dialog.selectedFiles().constFirst());
         });
         action(projectMenu, "Import Video && Autolabel…", { }, [this] { importVideo(); });
+        addVideoAction = action(projectMenu, "Add Video to Project…", {}, [this] { importVideo(true); });
+        addVideoAction->setToolTip("Add another recording without changing existing frames or boxes");
         action(projectMenu, "Open Project", QKeySequence::Open, [this] {
             const auto path = QFileDialog::getOpenFileName(this, "Open project database", {}, "SQLite databases (*.sqlite *.sqlite3 *.db *.sql);;All files (*)");
             if (!path.isEmpty())
@@ -596,7 +700,7 @@ public:
                 [this](const QModelIndex &, const QModelIndex &previous) {
                     if (previous.isValid() && filter() == ImageQueueModel::Unlabeled) {
                         const int oldRow = previous.data(Qt::UserRole).toInt();
-                        if (!ImageQueueModel::isUnlabeled(images[oldRow]))
+                        if (oldRow >= 0 && !ImageQueueModel::isUnlabeled(images[oldRow]))
                             queueModel.updateImage(oldRow);
                     }
                     showQueueImage();
@@ -604,6 +708,10 @@ public:
         connect(&queueFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
             confidenceLimit.setVisible(filter() == ImageQueueModel::LowConfidence);
             refreshQueue(row());
+        });
+        connect(&videoFilter, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
+            queueModel.selectedVideo = videoFilter.currentData().toInt();
+            refreshQueue(-1);
         });
         connect(&confidenceLimit, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value) {
             queueModel.confidenceLimit = value;
@@ -663,9 +771,11 @@ public:
         }
         undo.clear();
         redo.clear();
-        category.clear();
-        for (auto it = classes.begin(); it != classes.end(); ++it)
-            category.addItem(it.value(), it.key());
+        populateClasses(classes);
+        queueModel.collapsed.clear();
+        for (const auto &id : saved.value("collapsedVideos").toStringList())
+            queueModel.collapsed.insert(id.toInt());
+        updateVideoFilter(saved.value("selectedVideo", -1).toInt());
         {
             const QSignalBlocker block(&queueFilter);
             const int legacy = saved.value("pendingOnly").toBool() ? ImageQueueModel::Pending : ImageQueueModel::All;
@@ -690,6 +800,23 @@ public:
     }
 
 protected:
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (event->type() == QEvent::MouseButtonPress && object == queue.viewport()) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            const auto item = queue.indexAt(mouse->pos());
+            const auto header = item.data(ImageQueueModel::HeaderVideo);
+            if (header.isValid() && mouse->button() == Qt::LeftButton) {
+                const int id = header.toInt();
+                if (!queueModel.collapsed.remove(id))
+                    queueModel.collapsed.insert(id);
+                refreshQueue(row(), boxList.currentRow());
+                return true;
+            }
+        }
+        return QMainWindow::eventFilter(object, event);
+    }
+
     void showEvent(QShowEvent *event) override
     {
         QMainWindow::showEvent(event);
@@ -703,6 +830,29 @@ protected:
     }
 
 private:
+    void updateVideoFilter(int selected)
+    {
+        const QSignalBlocker block(&videoFilter);
+        videoFilter.clear();
+        videoFilter.addItem("All videos", -1);
+        queueModel.groupNames.clear();
+        const auto sources = dataset->videos();
+        if (!sources.isEmpty()
+            && std::any_of(images.cbegin(), images.cend(), [](const Image &image) { return image.videoId == 0; })) {
+            queueModel.groupNames.insert(0, "Other images");
+            videoFilter.addItem("Other images", 0);
+        }
+        for (auto it = sources.cbegin(); it != sources.cend(); ++it) {
+            const auto label = QString("%1 · %2").arg(it.key()).arg(QFileInfo(it.value().path).fileName());
+            queueModel.groupNames.insert(it.key(), label);
+            videoFilter.addItem(label, it.key());
+            videoFilter.setItemData(videoFilter.count() - 1, it.value().path, Qt::ToolTipRole);
+        }
+        videoFilter.setCurrentIndex(qMax(0, videoFilter.findData(selected)));
+        queueModel.selectedVideo = videoFilter.currentData().toInt();
+        videoFilter.setVisible(!sources.isEmpty());
+    }
+
     int sourceRowForId(int id) const
     {
         const auto it = std::lower_bound(images.cbegin(), images.cend(), id,
@@ -717,11 +867,16 @@ private:
             return;
         QVariantMap position;
         position.insert("filter", queueFilter.currentIndex());
+        position.insert("selectedVideo", queueModel.selectedVideo);
+        QStringList collapsed;
+        for (const int video : queueModel.collapsed)
+            collapsed.append(QString::number(video));
+        position.insert("collapsedVideos", collapsed);
         position.insert("confidenceLimit", queueModel.confidenceLimit);
         if (current())
             position.insert("imageId", current()->id);
         const auto top = queue.indexAt(QPoint(1, 0));
-        if (top.isValid()) {
+        if (top.isValid() && top.data(Qt::UserRole).toInt() >= 0) {
             position.insert("topId", images[top.data(Qt::UserRole).toInt()].id);
             position.insert("topOffset", queue.visualRect(top).top());
         }
@@ -856,8 +1011,11 @@ private:
         if (scope == Scope::Current) {
             batch.snapshot.append(*current());
         } else if (scope == Scope::Queue) {
-            for (int i = 0; i < queueModel.rowCount(); ++i)
-                batch.snapshot.append(images[queueModel.index(i).data(Qt::UserRole).toInt()]);
+            for (int i = 0; i < queueModel.rowCount(); ++i) {
+                const int source = queueModel.index(i).data(Qt::UserRole).toInt();
+                if (source >= 0)
+                    batch.snapshot.append(images[source]);
+            }
         } else if (scope != Scope::Map) {
             std::copy_if(images.cbegin(), images.cend(), std::back_inserter(batch.snapshot),
                          [](const Image &image) { return !image.removed; });
@@ -878,22 +1036,7 @@ private:
         try {
             runWithProgress(title, [&](const Dataset::Progress &progress) {
                 batch.run(python, checkpoint, *confidence, progress, [&](const QJsonArray &classes) {
-                    QMap<int, int> mapping;
-                    std::exception_ptr mappingFailure;
-                    QMetaObject::invokeMethod(
-                        this,
-                        [&] {
-                            try {
-                                if (mapClasses(classes, batch.modelDigest, scope == Scope::Map) && scope != Scope::Map)
-                                    mapping = modelMapping;
-                            } catch (...) {
-                                mappingFailure = std::current_exception();
-                            }
-                        },
-                        Qt::BlockingQueuedConnection);
-                    if (mappingFailure)
-                        std::rethrow_exception(mappingFailure);
-                    return mapping;
+                    return batchMapping(classes, batch.modelDigest, scope == Scope::Map, false);
                 });
             });
         } catch (const std::exception &error) {
@@ -950,14 +1093,101 @@ private:
             throw std::runtime_error((summary + "\n" + failure).toStdString());
     }
 
-    bool mapClasses(const QJsonArray &detections, const QString &digest, bool edit)
+    void populateClasses(const QMap<int, QString> &names, const QMap<int, int> &merges = {})
+    {
+        category.clear();
+        for (auto it = names.cbegin(); it != names.cend(); ++it)
+            category.addItem(it.value(), it.key());
+        quickClasses->reload(positionKey, merges);
+    }
+
+    void editClasses(bool quickAdd)
+    {
+        if (!dataset)
+            return;
+        QMap<int, QString> original;
+        for (int i = 0; i < category.count(); ++i)
+            original.insert(category.itemData(i).toInt(), category.itemText(i));
+        const int active = category.currentData().toInt();
+        const auto edits = editProjectClasses(this, original, dataset->nextClassId(), images, active, quickAdd);
+        if (!edits)
+            return;
+        dataset->updateClasses(original, edits->names, edits->merges);
+        const bool removed = std::any_of(original.keyBegin(), original.keyEnd(),
+                                         [&](int id) { return !edits->names.contains(id); });
+        const int selected = boxList.currentRow();
+        const int preferred = row();
+        if (removed) {
+            // A prior snapshot could otherwise restore a box with a deleted class.
+            undo.clear();
+            redo.clear();
+            settings.beginGroup(positionKey + "/models");
+            for (const auto &key : settings.childKeys()) {
+                auto mapping = settings.value(key).toMap();
+                for (auto it = mapping.begin(); it != mapping.end();) {
+                    const int id = it.value().toInt();
+                    if (edits->merges.contains(id))
+                        it.value() = edits->merges.value(id);
+                    else if (original.contains(id) && !edits->names.contains(id)) {
+                        it = mapping.erase(it);
+                        continue;
+                    }
+                    ++it;
+                }
+                settings.setValue(key, mapping);
+            }
+            settings.endGroup();
+            modelMapping.clear();
+            mappingDigest.clear();
+            images = dataset->images(true, true);
+        }
+        populateClasses(edits->names, edits->merges);
+        if (removed)
+            refreshQueue(preferred, -1, true);
+        else if (!quickAdd)
+            refresh(selected);
+        if (edits->draw >= 0) {
+            // A new class is for the next drawing. Never relabel the selected box implicitly.
+            boxList.setCurrentRow(-1);
+            category.setCurrentIndex(category.findData(edits->draw));
+            setTool(drawTool);
+            canvas.setFocus();
+            statusBar()->showMessage(QString("Draw with %1 · Press B to return to selection").arg(category.currentText()));
+        } else {
+            if (canvas.drawing || boxList.currentRow() < 0)
+                category.setCurrentIndex(qMax(0, category.findData(edits->merges.value(active, active))));
+            statusBar()->showMessage("Project classes updated.");
+        }
+    }
+
+    QMap<int, int> batchMapping(const QJsonArray &classes, const QString &digest, bool edit, bool existingOnly)
+    {
+        QMap<int, int> mapping;
+        std::exception_ptr failure;
+        QMetaObject::invokeMethod(
+            this,
+            [&] {
+                try {
+                    if (mapClasses(classes, digest, edit, existingOnly) && !edit)
+                        mapping = modelMapping;
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+            },
+            Qt::BlockingQueuedConnection);
+        if (failure)
+            std::rethrow_exception(failure);
+        return mapping;
+    }
+
+    bool mapClasses(const QJsonArray &detections, const QString &digest, bool edit, bool existingOnly)
     {
         const auto key = positionKey + "/models/" + digest;
         if (digest != mappingDigest) {
             mappingDigest = digest;
             modelMapping.clear();
             const auto stored = settings.value(key).toMap();
-            for (auto it=stored.cbegin(); it!=stored.cend(); ++it)
+            for (auto it = stored.cbegin(); it != stored.cend(); ++it)
                 if (it.value().toInt() < 0 || category.findData(it.value()) >= 0)
                     modelMapping.insert(it.key().toInt(), it.value().toInt());
         }
@@ -967,6 +1197,30 @@ private:
             const int id = detection.value("id").toInt();
             if (edit || !modelMapping.contains(id))
                 unmapped.insert(id, detection.value("name").toString());
+        }
+        if (existingOnly) {
+            // A user may have renamed or merged project classes since the first video.
+            // Match unique names or explicit user mappings, never numeric positions.
+            QMap<int, int> matched;
+            for (auto it = unmapped.cbegin(); it != unmapped.cend(); ++it) {
+                int target = -1;
+                for (int i = 0; i < category.count(); ++i) {
+                    if (category.itemText(i).compare(it.value(), Qt::CaseInsensitive) != 0)
+                        continue;
+                    if (target >= 0) {
+                        target = -1;
+                        break;
+                    }
+                    target = category.itemData(i).toInt();
+                }
+                if (target >= 0)
+                    matched.insert(it.key(), target);
+            }
+            if (matched.size() == unmapped.size()) {
+                for (auto it = matched.cbegin(); it != matched.cend(); ++it)
+                    modelMapping.insert(it.key(), it.value());
+                return true;
+            }
         }
         if (unmapped.isEmpty())
             return true;
@@ -1002,9 +1256,11 @@ private:
             }
             if (modelMapping.contains(entry.key()))
                 pick->setCurrentIndex(pick->findData(modelMapping.value(entry.key())));
-            if (!entry.value().trimmed().isEmpty())
-                pick->addItem(QString("Copy model class: %1").arg(entry.value()), copyClass);
-            pick->addItem("Create new class…", createClass);
+            if (!existingOnly) {
+                if (!entry.value().trimmed().isEmpty())
+                    pick->addItem(QString("Copy model class: %1").arg(entry.value()), copyClass);
+                pick->addItem("Create new class…", createClass);
+            }
             connect(pick, QOverload<int>::of(&QComboBox::currentIndexChanged), nameEdit, [=] {
                 const bool custom = pick->currentData().toInt() == createClass;
                 nameEdit->setVisible(custom);
@@ -1055,6 +1311,7 @@ private:
                     category.addItem(classes.value(id), id);
                 selectedMapping.insert(modelIds[index], id);
             }
+            quickClasses->reload(positionKey);
         }
         for (auto entry = selectedMapping.cbegin(); entry != selectedMapping.cend(); ++entry)
             modelMapping.insert(entry.key(), entry.value());
@@ -1261,11 +1518,12 @@ private:
 
     void nearbyFrames()
     {
-        if (!current() || current()->frame < 0 || dataset->videoSource().isEmpty()) {
+        if (!current() || current()->frame < 0 || !current()->videoId) {
             QMessageBox::information(this, "Nearby frames", "Select a frame in a video project with a linked source.");
             return;
         }
-        QString source = dataset->videoSource();
+        const int videoId = current()->videoId;
+        QString source = dataset->videoSource(videoId);
         if (!QFileInfo(source).isFile())
             source = QFileDialog::getOpenFileName(this, "Locate original video");
         if (source.isEmpty() || (python.isEmpty() && !chooseModel()))
@@ -1273,7 +1531,7 @@ private:
         QTemporaryDir job;
         if (!job.isValid())
             throw std::runtime_error(job.errorString().toStdString());
-        const auto digest = dataset->videoHash();
+        const auto digest = dataset->videoHash(videoId);
         const int center = current()->frame;
         QJsonObject result;
         runWithProgress("Read neighboring frames", [&](const Dataset::Progress &progress) {
@@ -1284,20 +1542,20 @@ private:
             return;
         QSet<int> existing;
         for (const auto &image : images)
-            if (!image.removed)
+            if (image.videoId == videoId && !image.removed)
                 existing.insert(image.frame);
         const int frame = showFrameGrid(this, job.path(), result, existing);
         if (frame < 0)
             return;
         int scene = 1, nearest = -1;
         for (const auto &image : images)
-            if (image.frame <= frame && image.frame > nearest) {
+            if (image.videoId == videoId && image.frame <= frame && image.frame > nearest) {
                 nearest = image.frame;
                 scene = image.scene;
             }
         const auto path = job.filePath(QString("images/train/f%1.jpg").arg(frame, 10, 10, QChar('0')));
-        const int id = dataset->addFrame(path, scene, frame);
-        auto loaded = dataset->images(true, true);
+        const int id = dataset->addFrame(path, scene, frame, videoId);
+        auto loaded = dataset->images(true, true, videoId);
         const auto added
             = std::find_if(loaded.cbegin(), loaded.cend(), [&](const Image &image) { return image.id == id; });
         if (added == loaded.cend())
@@ -1308,33 +1566,60 @@ private:
         statusBar()->showMessage("Frame added for manual review or autolabeling.");
     }
 
-    void importVideo()
+    void importVideo(bool append = false)
     {
+        if (append && !dataset)
+            return;
         const auto source = QFileDialog::getOpenFileName(
             this, "Open video", { }, "Videos (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.mts *.ts);;All files (*)");
-        if (source.isEmpty() || ((!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
+        if (source.isEmpty() || (!append && (!QFileInfo(checkpoint).isFile() || python.isEmpty()) && !chooseModel()))
             return;
+        if (python.isEmpty()) {
+            bool ok = false;
+            const auto interpreter
+                = QInputDialog::getText(this, "Video environment", "Python executable with OpenCV and NumPy",
+                                        QLineEdit::Normal, QStandardPaths::findExecutable("python"), &ok)
+                      .trimmed();
+            if (!ok || interpreter.isEmpty())
+                return;
+            python = interpreter;
+            settings.setValue("python", python);
+        }
 
+        const QString operation = append ? "Add video to project" : "Import video and autolabel";
         QDialog dialog(this);
-        dialog.setWindowTitle("Import video and autolabel");
+        dialog.setWindowTitle(operation);
         auto *form = new QFormLayout(&dialog);
         const QFileInfo file(source);
         form->addRow("Video", new QLabel(file.fileName()));
-        auto *model = new QLabel(QFileInfo(checkpoint).fileName());
+        QLineEdit *destination = nullptr;
+        QCheckBox *annotate = nullptr;
+        if (append) {
+            auto *target = new QLabel(QDir::toNativeSeparators(projectPath));
+            target->setWordWrap(true);
+            form->addRow("Open project", target);
+            annotate = new QCheckBox("Autolabel only the new frames");
+            annotate->setObjectName("autolabelNewFrames");
+            annotate->setChecked(QFileInfo(checkpoint).isFile());
+            form->addRow(annotate);
+        } else {
+            destination = new QLineEdit(file.dir().filePath(file.completeBaseName() + "-frames"));
+            auto *browse = new QPushButton("Browse…");
+            auto *path = new QHBoxLayout;
+            path->addWidget(destination);
+            path->addWidget(browse);
+            form->addRow("New project folder", path);
+            connect(browse, &QPushButton::clicked, &dialog, [&] {
+                const auto directory = QFileDialog::getExistingDirectory(&dialog, "Choose parent folder",
+                                                                         QFileInfo(destination->text()).absolutePath());
+                if (!directory.isEmpty())
+                    destination->setText(QDir(directory).filePath(QFileInfo(destination->text()).fileName()));
+            });
+        }
+        auto *model
+            = new QLabel(QFileInfo(checkpoint).isFile() ? QFileInfo(checkpoint).fileName() : "Select on import");
         model->setToolTip(checkpoint);
         form->addRow("Model", model);
-        auto *destination = new QLineEdit(file.dir().filePath(file.completeBaseName() + "-frames"));
-        auto *browse = new QPushButton("Browse…");
-        auto *path = new QHBoxLayout;
-        path->addWidget(destination);
-        path->addWidget(browse);
-        form->addRow("New project folder", path);
-        connect(browse, &QPushButton::clicked, &dialog, [&] {
-            const auto directory = QFileDialog::getExistingDirectory(&dialog, "Choose parent folder",
-                                                                     QFileInfo(destination->text()).absolutePath());
-            if (!directory.isEmpty())
-                destination->setText(QDir(directory).filePath(QFileInfo(destination->text()).fileName()));
-        });
         const int step = settings.value("video/step", 30).toInt();
         auto *sampling = new QComboBox;
         sampling->addItem("Scene and local changes + regular samples", -1);
@@ -1362,19 +1647,26 @@ private:
         form->addRow(help);
         const auto explain = [=] {
             const bool all = sampling->currentData().toInt() == 1;
+            const bool autoLabel = !annotate || annotate->isChecked();
+            model->setEnabled(autoLabel);
+            confidence->setEnabled(autoLabel);
             interval->setEnabled(sampling->currentData().toInt() == -1);
-            help->setText((all ? QString("Save every decoded frame. This can take a lot of disk space. "
-                                         "The threshold only affects scene numbering.")
-                               : QString("Save each detected scene’s endpoints and local changes between samples. "
-                                         "Lower the threshold for smaller changes. Brief events can still be missed. "
-                                         "Choose Every frame for full coverage."))
-                          + "\n\nThe project uses all model classes. Frames without detections stay available for "
-                            "manual labeling.");
+            help->setText(
+                (all ? QString("Save every decoded frame. This can take a lot of disk space. "
+                               "The threshold only affects scene numbering.")
+                     : QString("Save each detected scene’s endpoints and local changes between samples. "
+                               "Lower the threshold for smaller changes. Brief events can still be missed. "
+                               "Choose Every frame for full coverage."))
+                + (append ? "\n\nThis adds a separate video group. Existing annotations and classes are preserved."
+                          : "\n\nThe project uses all model classes. Frames without detections stay available for "
+                            "manual labeling."));
         };
+        if (annotate)
+            connect(annotate, &QCheckBox::toggled, &dialog, explain);
         connect(sampling, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, explain);
         explain();
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        buttons->button(QDialogButtonBox::Ok)->setText("Import and autolabel");
+        buttons->button(QDialogButtonBox::Ok)->setText(append ? "Add video" : "Import and autolabel");
         auto *preview = buttons->addButton("Preview…", QDialogButtonBox::ActionRole);
         connect(preview, &QPushButton::clicked, &dialog, [&] {
             guarded([&] {
@@ -1395,6 +1687,10 @@ private:
         form->addRow(buttons);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            if (append) {
+                dialog.accept();
+                return;
+            }
             const QFileInfo target(destination->text().trimmed());
             if (target.fileName().isEmpty() || target.exists() || target.isSymLink() || !target.dir().exists()) {
                 QMessageBox::information(&dialog, "New project folder",
@@ -1408,38 +1704,73 @@ private:
         if (dialog.exec() != QDialog::Accepted)
             return;
         const int mode = sampling->currentData().toInt();
-        const VideoImport video { source, QFileInfo(destination->text().trimmed()).absoluteFilePath(),
-                                  mode == -1 ? interval->value() : mode, threshold->value() };
+        const bool autolabelNew = !annotate || annotate->isChecked();
+        if (autolabelNew && !QFileInfo(checkpoint).isFile() && !chooseModel())
+            return;
+        const VideoImport video { source,
+                                  append ? QString() : QFileInfo(destination->text().trimmed()).absoluteFilePath(),
+                                  mode == -1 ? interval->value() : mode,
+                                  threshold->value(),
+                                  append ? projectPath : QString(),
+                                  autolabelNew };
         const double minimum = confidence->value();
         settings.setValue("video/step", video.step);
         settings.setValue("video/threshold", video.threshold);
-        settings.setValue(confidenceKey(), minimum);
+        if (autolabelNew)
+            settings.setValue(confidenceKey(), minimum);
         BatchPrediction batch;
+        std::exception_ptr failure;
         try {
-            runWithProgress("Import video and autolabel", [&](const Dataset::Progress &progress) {
-                batch.run(python, checkpoint, minimum, progress, { }, &video);
+            runWithProgress(operation, [&](const Dataset::Progress &progress) {
+                batch.run(
+                    python, checkpoint, minimum, progress,
+                    [&](const QJsonArray &classes) { return batchMapping(classes, batch.modelDigest, false, true); },
+                    &video);
             });
         } catch (...) {
-            if (!batch.projectPath.isEmpty())
-                openProject(batch.projectPath);
-            throw;
+            failure = std::current_exception();
         }
-        if (batch.projectPath.isEmpty())
+        int count = 0, manual = 0;
+        if (!batch.projectPath.isEmpty()) {
+            if (append) {
+                // IDs of the new frames follow all existing rows. Keep the current undo history.
+                auto added = dataset->images(true, true, batch.videoId);
+                const int first = images.size();
+                count = added.size();
+                manual = std::count_if(added.cbegin(), added.cend(), ImageQueueModel::isUnlabeled);
+                images += added;
+                queueModel.collapsed.remove(batch.videoId);
+                updateVideoFilter(-1);
+                const QSignalBlocker block(&queueFilter);
+                queueFilter.setCurrentIndex(ImageQueueModel::All);
+                confidenceLimit.hide();
+                refreshQueue(first, -1, true);
+                queue.scrollTo(queue.currentIndex(), QAbstractItemView::PositionAtCenter);
+            } else {
+                openProject(batch.projectPath);
+                count = images.size();
+                manual = std::count_if(images.cbegin(), images.cend(), ImageQueueModel::isUnlabeled);
+            }
+        }
+        if (failure)
+            std::rethrow_exception(failure);
+        if (!count)
             return;
-        openProject(batch.projectPath);
-        const int manual = std::count_if(images.cbegin(), images.cend(), ImageQueueModel::isUnlabeled);
-        const auto title = batch.processed == images.size() ? "Video project" : "Autolabeling stopped";
-        const auto summary = QString("Saved %1 of %2 decoded frames from %3 detected scenes.\n"
-                                     "Analyzed %4 frames. Skipped %5. Saved %6 pending suggestions.\n"
-                                     "Use the Unlabeled filter to review %7 frames without boxes.\n\n%8")
-                                 .arg(images.size())
-                                 .arg(batch.decoded)
-                                 .arg(batch.scenes)
-                                 .arg(batch.processed - batch.skipped)
-                                 .arg(batch.skipped)
-                                 .arg(batch.added)
-                                 .arg(manual)
-                                 .arg(batch.projectPath);
+        const auto title = autolabelNew && batch.processed != count ? "Autolabeling stopped"
+            : append                                                ? "Video added"
+                                                                    : "Video project";
+        auto summary = QString("Saved %1 of %2 decoded frames from %3 detected scenes.\n")
+                           .arg(count)
+                           .arg(batch.decoded)
+                           .arg(batch.scenes);
+        if (autolabelNew)
+            summary += QString("Analyzed %1 frames. Skipped %2. Saved %3 pending suggestions.\n")
+                           .arg(batch.processed - batch.skipped)
+                           .arg(batch.skipped)
+                           .arg(batch.added);
+        summary += QString("Use the Unlabeled filter to review %1 frames without boxes.\n\n%2")
+                       .arg(manual)
+                       .arg(batch.projectPath);
         if (batch.reported > batch.decoded)
             QMessageBox::warning(this, title,
                                  QString("The video reports %1 frames. Decoding may have "
@@ -1551,7 +1882,11 @@ private:
 
     void stepImage(int delta)
     {
-        const auto next = queueModel.index(queue.currentIndex().row() + delta);
+        int nextRow = queue.currentIndex().row() + delta;
+        while (nextRow >= 0 && nextRow < queueModel.rowCount()
+               && queueModel.index(nextRow).data(ImageQueueModel::HeaderVideo).isValid())
+            nextRow += delta;
+        const auto next = queueModel.index(nextRow);
         if (next.isValid())
             queue.setCurrentIndex(next);
         else if (filter() == ImageQueueModel::Unlabeled && current() && !ImageQueueModel::isUnlabeled(*current()))
@@ -1600,14 +1935,18 @@ private:
         boxList.clear();
         undoAction->setEnabled(!undo.isEmpty());
         redoAction->setEnabled(!redo.isEmpty());
+        addClassAction->setEnabled(dataset != nullptr);
+        manageClassesAction->setEnabled(dataset != nullptr);
+        customizeClassesAction->setEnabled(dataset != nullptr);
+        addVideoAction->setEnabled(dataset != nullptr);
         removeImage->setEnabled(current() != nullptr);
         reviewed->setEnabled(current() != nullptr);
         reviewed->setChecked(current() && current()->reviewed);
         markEmpty->setEnabled(current() && ImageQueueModel::isUnlabeled(*current()));
         rejectProject->setEnabled(!queueModel.pendingImageRows().isEmpty());
-        const auto count = queueModel.rowCount();
+        const auto count = queueModel.visibleImages();
         const QLocale locale;
-        queueCount->setText(filter() != ImageQueueModel::All
+        queueCount->setText(filter() != ImageQueueModel::All || count != queueModel.totalImages()
             ? QString("%1 / %2").arg(locale.toString(count), locale.toString(queueModel.totalImages()))
             : locale.toString(count));
         queue.viewport()->update();
@@ -1622,7 +1961,9 @@ private:
             updateSelection(-1);
             return;
         }
-        imageTitle->setText(QFileInfo(current()->source).fileName());
+        imageTitle->setText(current()->videoId ? queueModel.groupNames.value(current()->videoId)
+                                    + QString("  /  Frame %1 · Scene %2").arg(current()->frame).arg(current()->scene)
+                                               : QFileInfo(current()->source).fileName());
         imageTitle->setToolTip(current()->relative);
         int pending = 0;
         for (const auto &box : current()->boxes) {
@@ -1786,12 +2127,14 @@ private:
     History redo;
     ImageQueueModel queueModel{images};
     QListView queue;
+    QComboBox videoFilter;
     QComboBox queueFilter;
     QDoubleSpinBox confidenceLimit;
     QString replacement;
     Canvas canvas;
     QListWidget boxList;
     QComboBox category;
+    QuickClasses *quickClasses;
     QMenuBar *menu;
     QLabel *queueCount;
     QLabel *imageTitle;
@@ -1806,6 +2149,10 @@ private:
     QAction *reviewed;
     QAction *deleteBox;
     QAction *chooseModelAction;
+    QAction *addVideoAction;
+    QAction *addClassAction;
+    QAction *manageClassesAction;
+    QAction *customizeClassesAction;
     QAction *drawTool;
     QAction *panTool;
     QAction *selectTool;
@@ -1877,6 +2224,13 @@ void Window::buildWorkbench()
     queueCount->setToolTip("Images shown in the queue. When filtered, the second number is the project total.");
     queueHeader->addWidget(queueCount);
     left->addLayout(queueHeader);
+    videoFilter.setObjectName("videoFilter");
+    videoFilter.setAccessibleName("Source video");
+    videoFilter.setToolTip("Choose one recording or show all groups. Click a group name to collapse or expand it.");
+    videoFilter.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    videoFilter.setMinimumContentsLength(12);
+    videoFilter.hide();
+    left->addWidget(&videoFilter);
     queueFilter.addItems({"All images", "Pending only", "Unlabeled", "Low confidence", "Unreviewed",
                           "Empty with detections", "Label issues", "Not processed", "Inference errors",
                           "No matching detections", "One per scene", "Duplicate candidates"});
@@ -1890,6 +2244,7 @@ void Window::buildWorkbench()
     confidenceLimit.hide();
     left->addWidget(&confidenceLimit);
     queue.setModel(&queueModel);
+    queue.viewport()->installEventFilter(this);
     queue.setItemDelegate(new QueueDelegate(queue, images));
     queue.setUniformItemSizes(true);
     queue.setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -1950,10 +2305,29 @@ void Window::buildWorkbench()
     auto *classLabel = new QLabel("Selected class");
     classLabel->setBuddy(&category);
     right->addWidget(classLabel);
+    category.setObjectName("selectedClass");
     category.setMinimumContentsLength(9);
     category.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     category.setToolTip("Change the selected box class, or choose the class for a new box.");
-    right->addWidget(&category);
+    auto *classRow = new QHBoxLayout;
+    classRow->setSpacing(6);
+    classRow->addWidget(&category, 1);
+    auto *addClass = toolButton(addClassAction, "+");
+    addClass->setObjectName("addClass");
+    addClass->setAccessibleName("Add class");
+    addClass->setMinimumWidth(32);
+    classRow->addWidget(addClass);
+    right->addLayout(classRow);
+    quickClasses = new QuickClasses(category, settings, customizeClassesAction, [this](int id) {
+        if (!dataset || busy)
+            return;
+        const int index = category.findData(id);
+        if (index >= 0) {
+            category.setCurrentIndex(index);
+            guarded([this] { applyClass(); });
+        }
+    });
+    right->addWidget(quickClasses);
     auto *decisions = new QHBoxLayout;
     for (auto *decision : {approve, reject}) {
         auto *button = toolButton(decision, decision == approve ? "Approve  Y" : "Reject  N");
@@ -2010,10 +2384,17 @@ void Window::buildWorkbench()
         #canvasStage QToolButton, #canvasStage QPushButton { padding: 5px 9px; color: #eef4ef; background: #35423a; border: none; border-radius: 4px; }
         #canvasStage QToolButton:checked { color: #1d3322; background: #c4dfa7; }
         #inspector QToolButton { padding: 7px 5px; border: 1px solid #cbd5cd; border-radius: 5px; }
+        #inspector #addClass { padding: 2px 6px; background: #e1eedc; font-size: 18px; font-weight: bold; }
+        #inspector #addClass:hover { background: #c3ef8c; }
         #approve { background: #c3ef8c; color: #22351c; }
         #reject, #rejectAllPending, #undo { background: #ffffff; color: #27382e; }
         #inspector QToolButton:disabled { background: #f0f2ed; color: #68746c; }
         #inspector QToolButton:checked { background: #c3ef8c; color: #22351c; }
+        #quickClasses QToolButton { padding: 4px 5px; background: #f5f8f4; color: #26382c; }
+        #quickClasses QToolButton:hover { background: #e1eedc; border-color: #80a37a; }
+        #quickClasses QToolButton:checked { color: #19371c; background: #c3ef8c; border-color: #7ca660; font-weight: bold; }
+        #quickClasses #editQuickClasses { border: none; background: transparent; padding: 2px 4px; color: #356338; }
+        #quickClasses #editQuickClasses:hover { background: #e1eedc; }
     )");
 }
 

@@ -49,6 +49,14 @@ with tempfile.TemporaryDirectory() as directory:
             writer.write(np.full((64, 96, 3), color, np.uint8))
     writer.release()
 
+    # Same basename and overlapping frame numbers, but a different recording.
+    second = root / "other" / video.name
+    second.parent.mkdir()
+    writer = cv2.VideoWriter(str(second), cv2.VideoWriter_fourcc(*"MJPG"), 25, (96, 64))
+    assert writer.isOpened()
+    for color in [(20, 20, 230)] * 5 + [(180, 0, 0)]:
+        writer.write(np.full((64, 96, 3), color, np.uint8))
+    writer.release()
     assert extract(video, root / "boundaries", 0, 20) == {"scenes": 4, "decoded": 10, "saved": 6}
     assert extract(video, root / "every", 1, 20)["saved"] == 10
     preview = extract(video,root / "preview",3,20,preview=True)
@@ -86,9 +94,9 @@ with tempfile.TemporaryDirectory() as directory:
     model = root / "local.pt"
     model.write_bytes(b"fixture")
     environment = dict(os.environ, PYTHONPATH=directory, QT_FORCE_STDERR_LOGGING="1")
-    subprocess.run([sys.argv[1], sys.executable, model, video, root / "project with spaces"],
+    subprocess.run([sys.argv[1], sys.executable, model, video, root / "project with spaces", second],
                    env=environment, check=True, timeout=60)
     if len(sys.argv)>2:
         environment["QT_QPA_PLATFORM"]="offscreen"
-        subprocess.run([sys.argv[2], sys.executable, model, video],env=environment,check=True,timeout=35)
+        subprocess.run([sys.argv[2], sys.executable, model, video, second],env=environment,check=True,timeout=45)
     assert not list(root.glob(".video-import-*"))

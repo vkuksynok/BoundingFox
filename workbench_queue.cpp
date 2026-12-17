@@ -39,11 +39,30 @@ QVariant ImageQueueModel::data(const QModelIndex &index, int role) const
     if (!index.isValid() || index.row() >= visible.size())
         return { };
     const int sourceRow = visible[index.row()];
+    if (sourceRow < 0) {
+        const int video = -1 - sourceRow;
+        if (role == HeaderVideo)
+            return video;
+        if (role == GroupExpanded)
+            return !collapsed.contains(video);
+        if (role == GroupCount)
+            return QString("%1 / %2 images").arg(groupCounts.value(video)).arg(groupTotals.value(video));
+        if (role == Qt::DisplayRole || role == Qt::ToolTipRole)
+            return groupNames.value(video);
+        return role == Qt::UserRole ? QVariant(-1) : QVariant();
+    }
     if (role == Qt::UserRole)
         return sourceRow;
     if (role == Qt::DisplayRole || role == Qt::ToolTipRole)
         return images[sourceRow].relative;
     return { };
+}
+
+Qt::ItemFlags ImageQueueModel::flags(const QModelIndex &index) const
+{
+    if (!index.isValid() || index.row() >= visible.size() || visible[index.row()] < 0)
+        return Qt::NoItemFlags;
+    return QAbstractListModel::flags(index);
 }
 
 bool ImageQueueModel::isUnlabeled(const Image &image)
@@ -56,7 +75,7 @@ bool ImageQueueModel::isUnlabeled(const Image &image)
 bool ImageQueueModel::matches(int imageRow) const
 {
     const auto &image = images[imageRow];
-    if (image.removed)
+    if (image.removed || (selectedVideo >= 0 && image.videoId != selectedVideo))
         return false;
     switch (filter) {
     case All:
@@ -91,7 +110,11 @@ bool ImageQueueModel::matches(int imageRow) const
 
 bool ImageQueueModel::precedes(int left, int right) const
 {
-    if (right < 0 || right >= images.size())
+    const int leftVideo = left < 0 ? -1 - left : images[left].videoId;
+    const int rightVideo = right < 0 ? -1 - right : images[right].videoId;
+    if (leftVideo != rightVideo)
+        return leftVideo < rightVideo;
+    if (left < 0 || right < 0)
         return left < right;
     if (images[left].frame != images[right].frame)
         return images[left].frame < images[right].frame;
@@ -103,8 +126,11 @@ void ImageQueueModel::rebuild(Filter selected)
     beginResetModel();
     filter = selected;
     visible.clear();
+    groupCounts.clear();
+    groupTotals.clear();
+    headerCount = 0;
     representatives.clear();
-    QSet<int> scenes;
+    QSet<QPair<int, int>> scenes;
     pendingRows.clear();
     visible.reserve(images.size());
     total = 0;
@@ -112,24 +138,40 @@ void ImageQueueModel::rebuild(Filter selected)
         if (images[i].removed)
             continue;
         ++total;
-        const auto scene = images[i].scene;
-        if (filter == Scenes && scene > 0 && !scenes.contains(scene)) {
+        const int video = images[i].videoId;
+        ++groupTotals[video];
+        const auto scene = images[i].sceneKey();
+        if (filter == Scenes && images[i].scene > 0 && !scenes.contains(scene)) {
             scenes.insert(scene);
             representatives.insert(i);
         }
         const bool pending = hasPending(images[i]);
         if (pending)
             pendingRows.insert(i);
-        if (matches(i))
-            visible.append(i);
+        if (matches(i)) {
+            ++groupCounts[video];
+            if (!grouped() || !collapsed.contains(video))
+                visible.append(i);
+        }
     }
-    if (!images.isEmpty() && images.first().frame >= 0)
+    if (grouped()) {
+        for (auto it = groupTotals.cbegin(); it != groupTotals.cend(); ++it) {
+            visible.append(-1 - it.key());
+            ++headerCount;
+        }
+    }
+    if (grouped() || !groupNames.isEmpty() || (!images.isEmpty() && images.first().frame >= 0))
         std::sort(visible.begin(), visible.end(), [this](int a, int b) { return precedes(a, b); });
     endResetModel();
 }
 
 void ImageQueueModel::updateImage(int imageRow, bool keepEditing)
 {
+    const int video = images[imageRow].videoId;
+    if (grouped() && collapsed.contains(video)) {
+        rebuild(filter);
+        return;
+    }
     const auto it
         = std::lower_bound(visible.cbegin(), visible.cend(), imageRow, [this](int a, int b) { return precedes(a, b); });
     const int position = int(it - visible.cbegin());
@@ -148,19 +190,38 @@ void ImageQueueModel::updateImage(int imageRow, bool keepEditing)
     } else if (present) {
         beginRemoveRows({ }, position, position);
         visible.removeAt(position);
+        --groupCounts[video];
         endRemoveRows();
     } else if (needed) {
         beginInsertRows({ }, position, position);
         visible.insert(position, imageRow);
+        ++groupCounts[video];
         endInsertRows();
+    }
+    if (grouped() && present != needed) {
+        const int header = visible.indexOf(-1 - video);
+        if (header >= 0)
+            emit dataChanged(index(header), index(header));
     }
 }
 
 QModelIndex ImageQueueModel::nearest(int imageRow) const
 {
-    const auto it
-        = std::lower_bound(visible.cbegin(), visible.cend(), imageRow, [this](int a, int b) { return precedes(a, b); });
-    return index(it == visible.cend() ? visible.size() - 1 : int(it - visible.cbegin()));
+    int pos = 0;
+    if (imageRow >= images.size())
+        pos = visible.size();
+    else if (imageRow >= 0)
+        pos = int(std::lower_bound(visible.cbegin(), visible.cend(), imageRow,
+                                   [this](int a, int b) { return precedes(a, b); })
+                  - visible.cbegin());
+    while (pos < visible.size() && visible[pos] < 0)
+        ++pos;
+    if (pos == visible.size()) {
+        --pos;
+        while (pos >= 0 && visible[pos] < 0)
+            --pos;
+    }
+    return index(pos);
 }
 
 QueueDelegate::QueueDelegate(QListView &view, const QVector<Image> &images)
@@ -208,10 +269,36 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
 {
     if (!index.isValid())
         return;
-    const auto &image = images[index.data(Qt::UserRole).toInt()];
     const auto r = option.rect.adjusted(2, 1, -2, -1);
     p->save();
     p->setClipRect(r);
+    if (index.data(ImageQueueModel::HeaderVideo).isValid()) {
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor("#e2ebe4"));
+        p->drawRoundedRect(r, 5, 5);
+        p->setBrush(QColor("#244633"));
+        p->save();
+        p->translate(r.left() + 13, r.center().y());
+        p->setRenderHint(QPainter::Antialiasing);
+        if (index.data(ImageQueueModel::GroupExpanded).toBool())
+            p->rotate(90);
+        const QPointF arrow[] = { { -3, -5 }, { 3, 0 }, { -3, 5 } };
+        p->drawPolygon(arrow, 3);
+        p->restore();
+        p->setPen(QColor("#244633"));
+        const QRect title(r.left() + 24, r.top() + 2, qMax(0, r.width() - 29), r.height() / 2);
+        auto font = option.font;
+        font.setBold(true);
+        p->setFont(font);
+        p->drawText(title, Qt::AlignVCenter | Qt::AlignLeft,
+                    QFontMetrics(font).elidedText(index.data().toString(), Qt::ElideMiddle, title.width()));
+        p->setFont(option.font);
+        p->drawText(title.translated(0, title.height() - 2), Qt::AlignVCenter | Qt::AlignLeft,
+                    index.data(ImageQueueModel::GroupCount).toString());
+        p->restore();
+        return;
+    }
+    const auto &image = images[index.data(Qt::UserRole).toInt()];
     const bool selected = option.state & QStyle::State_Selected;
     if (selected || (option.state & QStyle::State_MouseOver)) {
         p->setPen(Qt::NoPen);
@@ -235,8 +322,9 @@ void QueueDelegate::paint(QPainter *p, const QStyleOptionViewItem &option, const
     const int width = qMax(0, r.right() - left - 5);
     p->setPen(QColor("#1d2921"));
     const QRect title(left, r.top() + 2, width, r.height() / 2);
-    p->drawText(title, Qt::AlignLeft | Qt::AlignVCenter,
-                option.fontMetrics.elidedText(QFileInfo(image.relative).fileName(), Qt::ElideMiddle, width));
+    const auto name = image.videoId ? QString("Frame %1 · Scene %2").arg(image.frame).arg(image.scene)
+                                    : QFileInfo(image.relative).fileName();
+    p->drawText(title, Qt::AlignLeft | Qt::AlignVCenter, option.fontMetrics.elidedText(name, Qt::ElideMiddle, width));
     const auto pending = std::count_if(image.boxes.cbegin(), image.boxes.cend(),
                                        [](const Box &box) { return box.origin == "pending"; });
     p->setPen(QColor("#536359"));
