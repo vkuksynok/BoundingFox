@@ -139,8 +139,8 @@ QString workbenchStyleSheet()
         #sectionTitle { color: @muted; font-size: 11px; font-weight: bold; }
         QSplitter::handle { background: @border; }
         #imageQueue, #boxList, #classVisibility { background: transparent; color: @text; border: none; outline: none; }
-        #boxList::item, #classVisibility::item { padding: 5px 3px; }
-        #boxList::item:selected, #classVisibility::item:selected { background: @soft; color: @softText; border-radius: 4px; }
+        #classVisibility::item { padding: 5px 3px; }
+        #classVisibility::item:selected { background: @soft; color: @softText; border-radius: 4px; }
         #inspectorTabs::pane { border: none; border-top: 1px solid @border; }
         #inspectorTabs QTabBar::tab { background: transparent; color: @muted; padding: 6px 12px; border: none;
                                       border-bottom: 2px solid transparent; font-weight: bold; }
@@ -155,6 +155,7 @@ QString workbenchStyleSheet()
         #canvasStage QToolButton:checked { color: #1d3322; background: #c4dfa7; }
         #canvasStage #hiddenClasses { color: #2b2105; background: #ffd465; font-weight: bold; }
         #canvasStage #hiddenClasses:hover { background: #ffe08f; }
+        #groupSeparator { background: @controlBorder; }
         #inspector QToolButton { padding: 7px 5px; color: @text; background: @control; border: 1px solid @controlBorder; border-radius: 5px; }
         #inspector QToolButton:hover { border-color: @link; }
         #inspector #addClass { padding: 2px 6px; background: @soft; font-size: 18px; font-weight: bold; }

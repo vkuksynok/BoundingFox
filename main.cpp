@@ -1,5 +1,6 @@
 #include "editor.h"
 #include "batch_prediction.h"
+#include "box_cards.h"
 #include "class_editor.h"
 #include "quick_classes.h"
 #include "dataset.h"
@@ -190,8 +191,9 @@ public:
         if (frame.isEmpty())
             return;
         for (int index = 0; index < boxes.size(); ++index) {
-            // Hidden classes are neither drawn nor clickable. A box selected in the list stays visible.
-            if (boxes[index].origin == "rejected" || (index != selected && hidden.contains(boxes[index].category))) {
+            // Hidden boxes and classes are neither drawn nor clickable. A box selected in the list stays visible.
+            if (boxes[index].origin == "rejected"
+                || (index != selected && (boxes[index].hidden || hidden.contains(boxes[index].category)))) {
                 rectangles.append(nullptr);
                 continue;
             }
@@ -206,6 +208,7 @@ public:
             fill.setAlpha(index == selected ? 46 : pending ? 0 : 18);
             auto *rectangle = graphics.addRect(boxes[index].rect, pen, fill);
             rectangle->setZValue(index == selected ? 2 : 1);
+            rectangle->setData(LockedData, boxes[index].isLocked());
             if (pending) {
                 // White under the dashes makes suggestions stand out from annotations of the same class.
                 auto *under = new QGraphicsRectItem(boxes[index].rect, rectangle);
@@ -227,6 +230,8 @@ public:
             text->setBrush(textOn(color));
             text->setPos(4, 1);
             tag->setRect(text->boundingRect().adjusted(0, 0, 8, 2));
+            if (boxes[selected].isLocked())
+                return;
             for (const auto &corner : corners(boxes[selected].rect)) {
                 auto *handle = graphics.addRect(-4, -4, 8, 8, QPen(Qt::black), QBrush(QColor("#ffe080")));
                 handle->setFlag(QGraphicsItem::ItemIgnoresTransformations);
@@ -369,7 +374,8 @@ protected:
             start(point, QRectF(point, point), -1);
             return;
         }
-        if (selected >= 0 && selected < rectangles.size() && rectangles[selected]) {
+        if (selected >= 0 && selected < rectangles.size() && rectangles[selected]
+            && !rectangles[selected]->data(LockedData).toBool()) {
             const auto rect = rectangles[selected]->rect();
             const auto positions = corners(rect);
             int closest = -1;
@@ -391,8 +397,10 @@ protected:
                 continue;
             const auto rect = rectangles[i]->rect();
             if (rect.contains(point)) {
+                const bool locked = rectangles[i]->data(LockedData).toBool();
                 select(i);
-                start(point, rect, i);
+                if (!locked)
+                    start(point, rect, i);
                 return;
             }
         }
@@ -529,6 +537,7 @@ private:
     }
 
     static constexpr double maxZoom = 40.0;
+    static constexpr int LockedData = 0;
     std::optional<QPointF> cursorPosition;
     std::optional<QPoint> middlePan;
     bool autoFit = true;
@@ -762,19 +771,7 @@ public:
         connect(&category, QOverload<int>::of(&QComboBox::activated), this, [this] {
             guarded([this] { applyClass(); });
         });
-        deleteBox = action(editMenu, "Delete Box", QKeySequence(Qt::Key_Delete), [this] {
-            const int row = boxList.currentRow();
-            if (current() && row >= 0 && current()->boxes[row].origin != "rejected") {
-                const bool modelBox = !current()->boxes[row].suggestionKey.isEmpty();
-                change([&](Image &image) {
-                    if (modelBox)
-                        image.boxes[row].origin = "rejected";
-                    else
-                        image.boxes.removeAt(row);
-                });
-                statusBar()->showMessage(modelBox ? tx("Rejected model box. Undo restores it.") : tx("Deleted box. Undo restores it."));
-            }
-        });
+        deleteBox = action(editMenu, "Delete Box", QKeySequence(Qt::Key_Delete), [this] { deleteSelectedBox(); });
         deleteBox->setAutoRepeat(false);
         tip(deleteBox, "Delete the selected box (Del)");
         approve->setAutoRepeat(false);
@@ -808,11 +805,10 @@ public:
             }
             if (!current()->reviewed
                 && std::any_of(current()->boxes.cbegin(), current()->boxes.cend(), [this](const ::Box &box) {
-                       return box.origin != "rejected" && hiddenClasses.contains(box.category);
+                       return box.origin != "rejected" && isHidden(box);
                    })
-                && QMessageBox::question(this, tx("Hidden classes"),
-                                         tx("Some boxes on this image belong to hidden classes and are not shown. "
-                                            "Mark the image reviewed anyway?"),
+                && QMessageBox::question(this, tx("Hidden boxes"),
+                                         tx("Some boxes on this image are hidden. Mark the image reviewed anyway?"),
                                          QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
                        != QMessageBox::Yes) {
                 reviewed->setChecked(false);
@@ -876,6 +872,10 @@ public:
             if (current() && index >= 0 && index < current()->boxes.size())
                 canvas.zoomToBox(current()->boxes[index].rect);
         });
+        boxList.act = [this](int index, BoxCards::Action action) { cardAction(index, action); };
+        boxList.setClass = [this](int index, int id) {
+            editFromCard(index, [this, id] { setSelectedClass(id); });
+        };
         canvas.select = [this](int selection) { boxList.setCurrentRow(selection); };
         canvas.commit = [this](int index, const QRectF &rect) {
             guarded([&] {
@@ -1083,7 +1083,7 @@ private:
         const bool pending = box && box->origin == "pending";
         approve->setEnabled(pending);
         reject->setEnabled(pending);
-        deleteBox->setEnabled(box && box->origin != "rejected");
+        deleteBox->setEnabled(box && box->origin != "rejected" && !box->isLocked());
         canvas.selected = selected;
         if (current()) {
             const QString name = selected < 0 ? QString() :
@@ -1334,7 +1334,7 @@ private:
         populateClasses(edits->names, edits->merges);
         if (removed)
             refreshQueue(preferred, -1, true);
-        else if (!quickAdd)
+        else
             refresh(selected);
         if (edits->draw >= 0) {
             // A new class is for the next drawing. Never relabel the selected box implicitly.
@@ -1574,12 +1574,11 @@ private:
             return;
         if (allPending
             && std::any_of(current()->boxes.cbegin(), current()->boxes.cend(), [this](const ::Box &box) {
-                   return box.origin == "pending" && hiddenClasses.contains(box.category);
+                   return box.origin == "pending" && isHidden(box);
                })) {
             // As with marking an image reviewed, do not discard suggestions the reviewer cannot see.
-            QMessageBox confirm(QMessageBox::Question, tx("Hidden classes"),
-                                tx("Some pending suggestions on this image belong to hidden classes and are not "
-                                   "shown. Reject them as well?"),
+            QMessageBox confirm(QMessageBox::Question, tx("Hidden boxes"),
+                                tx("Some pending suggestions on this image are hidden. Reject them as well?"),
                                 QMessageBox::Cancel, this);
             auto *rejectButton = confirm.addButton(tx("Reject all"), QMessageBox::DestructiveRole);
             confirm.setDefaultButton(QMessageBox::Cancel);
@@ -2275,7 +2274,6 @@ private:
         if (dataset)
             saveTimer.start();
         const QSignalBlocker block(&boxList);
-        boxList.clear();
         undoAction->setEnabled(!undo.isEmpty());
         redoAction->setEnabled(!redo.isEmpty());
         addClassAction->setEnabled(dataset != nullptr);
@@ -2294,6 +2292,7 @@ private:
             : locale.toString(count));
         queue.viewport()->update();
         if (!current()) {
+            boxList.setCards(-1, {});
             imageTitle->setText(!dataset ? tx("Open a project or import a dataset")
                 : !queueModel.totalImages() ? tx("No images in this dataset")
                 : filter() == ImageQueueModel::Duplicates ? tx("Use Project → Find duplicate images") : tx("No matching images"));
@@ -2310,29 +2309,14 @@ private:
                                                : QFileInfo(current()->source).fileName());
         imageTitle->setToolTip(current()->relative);
         int pending = 0;
+        // Rejected boxes keep a hidden card: canvas selection and Undo use box indices throughout the session.
+        QVector<BoxCard> cards;
+        cards.reserve(current()->boxes.size());
         for (const auto &box : current()->boxes) {
-            if (box.origin == "rejected") {
-                // Canvas selection and Undo use box indices throughout the current session.
-                auto *item = new QListWidgetItem(&boxList);
-                item->setHidden(true);
-                continue;
-            }
             pending += box.origin == "pending";
-            const auto name = category.itemText(category.findData(box.category));
-            const auto score = box.confidence < 0 ? QString() : QString(" · %1%").arg(box.confidence * 100, 0, 'f', 1);
-            const auto origin = box.origin == "pending" ? tx("pending")
-                : box.origin == "approved"             ? tx("approved")
-                : box.origin == "manual"               ? tx("manual")
-                : box.origin == "imported"             ? tx("imported")
-                                                       : box.origin;
-            auto *item = new QListWidgetItem(name + "\n" + origin + score, &boxList);
-            const auto color = classColors.value(box.category, defaultClassColor(box.category));
-            item->setIcon(colorSwatch(color, 14, box.origin == "pending"));
-            if (hiddenClasses.contains(box.category)) {
-                item->setForeground(palette().color(QPalette::Disabled, QPalette::Text));
-                item->setToolTip(tx("This class is hidden on the image. Show it on the Labels tab."));
-            }
+            cards.append(cardOf(box));
         }
+        boxList.setCards(current()->id, cards);
         rejectAll->setEnabled(pending > 0);
         pendingLabel->setText(tx("%1 pending in image").arg(pending));
         updateLabelCounts();
@@ -2383,13 +2367,137 @@ private:
 
     void applyClass()
     {
+        if (!canvas.drawing && category.currentIndex() >= 0)
+            setSelectedClass(category.currentData().toInt());
+    }
+
+    void setSelectedClass(int id)
+    {
         const int selected = boxList.currentRow();
-        if (canvas.drawing || !current() || selected < 0 || category.currentIndex() < 0 ||
-            current()->boxes[selected].origin == "rejected")
+        if (!current() || selected < 0 || current()->boxes[selected].origin == "rejected"
+            || current()->boxes[selected].category == id)
             return;
-        const int id = category.currentData().toInt();
-        if (current()->boxes[selected].category != id)
-            change([&](Image &image) { image.boxes[selected].category = id; });
+        if (current()->boxes[selected].isLocked()) {
+            category.setCurrentIndex(category.findData(current()->boxes[selected].category));
+            statusBar()->showMessage(tx("This box is locked. Unlock it on its card to edit it."));
+            return;
+        }
+        change([&](Image &image) { image.boxes[selected].category = id; });
+    }
+
+    void deleteSelectedBox()
+    {
+        const int row = boxList.currentRow();
+        if (!current() || row < 0 || current()->boxes[row].origin == "rejected" || current()->boxes[row].isLocked())
+            return;
+        const bool modelBox = !current()->boxes[row].suggestionKey.isEmpty();
+        change([&](Image &image) {
+            if (modelBox)
+                image.boxes[row].origin = "rejected";
+            else
+                image.boxes.removeAt(row);
+        });
+        statusBar()->showMessage(modelBox ? tx("Rejected model box. Undo restores it.")
+                                          : tx("Deleted box. Undo restores it."));
+    }
+
+    void duplicateSelectedBox()
+    {
+        const int row = boxList.currentRow();
+        if (!current() || row < 0)
+            return;
+        const int id = current()->boxes[row].category;
+        auto rect = current()->boxes[row].rect;
+        // Offset the copy to make it visible, towards the side of the image that has room.
+        const auto shift = [](double start, double length, double limit) {
+            const double step = qMin(10.0, length / 2);
+            return start + length + step <= limit ? step : -qMin(step, start);
+        };
+        rect.translate(shift(rect.x(), rect.width(), current()->size.width()),
+                       shift(rect.y(), rect.height(), current()->size.height()));
+        change([&](Image &image) {
+            image.boxes.append({ id, rect, "manual" });
+            image.empty = false;
+        }, false, int(current()->boxes.size()));
+        statusBar()->showMessage(tx("Duplicated box. Drag the copy into place."));
+    }
+
+    bool isHidden(const ::Box &box) const { return box.hidden || hiddenClasses.contains(box.category); }
+
+    BoxCard cardOf(const ::Box &box) const
+    {
+        BoxCard card;
+        card.category = box.category;
+        card.name = category.itemText(category.findData(box.category));
+        card.origin = box.origin == "pending" ? tx("pending")
+            : box.origin == "approved"        ? tx("approved")
+            : box.origin == "manual"          ? tx("manual")
+            : box.origin == "imported"        ? tx("imported")
+                                              : box.origin;
+        if (box.confidence >= 0)
+            card.score = QString("%1%").arg(box.confidence * 100, 0, 'f', 1);
+        card.color = classColors.value(box.category, defaultClassColor(box.category));
+        card.rejected = box.origin == "rejected";
+        card.pending = box.origin == "pending";
+        card.hidden = box.hidden;
+        card.classHidden = hiddenClasses.contains(box.category);
+        card.locked = box.isLocked();
+        return card;
+    }
+
+    // Run an edit on the box of a card. Selecting the box shows its class in the class selector, which
+    // in drawing mode would silently replace the class chosen for the next box.
+    void editFromCard(int index, const std::function<void()> &edit)
+    {
+        if (busy || !current() || index < 0 || index >= current()->boxes.size())
+            return;
+        const auto chosen = category.currentData();
+        guarded([&] {
+            boxList.setCurrentRow(index);
+            edit();
+        });
+        if (canvas.drawing && chosen.isValid())
+            category.setCurrentIndex(category.findData(chosen));
+    }
+
+    void cardAction(int index, BoxCards::Action action)
+    {
+        using Action = BoxCards::Action;
+        if (busy || !current() || index < 0 || index >= current()->boxes.size())
+            return;
+        auto &box = current()->boxes[index];
+        switch (action) {
+        case Action::Hide:
+            box.hidden = !box.hidden;
+            boxList.setCard(index, cardOf(box));
+            // The selected box is always drawn, so hiding it also clears the selection.
+            if (box.hidden && boxList.currentRow() == index)
+                boxList.setCurrentRow(-1);
+            updateSelection(boxList.currentRow());
+            break;
+        case Action::Lock:
+            box.locked = !box.locked;
+            boxList.setCard(index, cardOf(box));
+            updateSelection(boxList.currentRow());
+            break;
+        case Action::Approve:
+            editFromCard(index, [this] { review(ReviewAction::Approve); });
+            break;
+        case Action::Reject:
+            editFromCard(index, [this] { review(ReviewAction::Reject); });
+            break;
+        case Action::Delete:
+            editFromCard(index, [this] { deleteSelectedBox(); });
+            break;
+        case Action::Duplicate:
+            editFromCard(index, [this] { duplicateSelectedBox(); });
+            break;
+        case Action::Zoom:
+            editFromCard(index, [this, index] { canvas.zoomToBox(current()->boxes[index].rect); });
+            break;
+        default:
+            break;
+        }
     }
 
     struct ViewLocation {
@@ -2453,6 +2561,13 @@ private:
             prior->inference = image.inference;
             prior->inferenceError = image.inferenceError;
             prior->runKey = image.runKey;
+            // Hiding and locking are not edits, so Undo leaves them as they are.
+            if (prior->boxes.size() == image.boxes.size()) {
+                for (int i = 0; i < image.boxes.size(); ++i) {
+                    prior->boxes[i].hidden = image.boxes[i].hidden;
+                    prior->boxes[i].locked = image.boxes[i].locked;
+                }
+            }
             saveChange(image, *prior);
             to.append({image, previous});
             if (image.removed == prior->removed)
@@ -2505,8 +2620,8 @@ private:
     QDoubleSpinBox confidenceLimit;
     QString replacement;
     Canvas canvas;
-    QListWidget boxList;
     QComboBox category;
+    BoxCards boxList { category };
     QuickClasses *quickClasses;
     QMenuBar *menu;
     QLabel *queueCount;
@@ -2699,14 +2814,23 @@ void Window::buildWorkbench()
     panel->setObjectName("inspector");
     auto *right = new QVBoxLayout(panel);
     right->setContentsMargins(13, 13, 13, 13);
-    right->setSpacing(9);
+    right->setSpacing(6);
+    // Rows of one group sit close together. A line with wider gaps separates the groups.
+    auto separateGroup = [right] {
+        auto *line = new QWidget;
+        line->setObjectName("groupSeparator");
+        line->setAttribute(Qt::WA_StyledBackground);
+        line->setFixedHeight(1);
+        right->addSpacing(6);
+        right->addWidget(line);
+        right->addSpacing(6);
+    };
     right->addWidget(heading("INSPECTOR"));
     // Objects and labels side by side, as in the CVAT sidebar.
     auto *tabs = new QTabWidget;
     tabs->setObjectName("inspectorTabs");
     tabs->setDocumentMode(true);
     boxList.setObjectName("boxList");
-    tip(&boxList, "Double-click a box to zoom to it in the image.");
     tabs->addTab(&boxList, QString());
     auto *labelsPage = new QWidget;
     auto *labelsLayout = new QVBoxLayout(labelsPage);
@@ -2749,6 +2873,7 @@ void Window::buildWorkbench()
         setClassesVisible(hidden);
     });
     right->addWidget(tabs, 1);
+    separateGroup();
     auto *classLabel = new QLabel;
     translated([classLabel] { classLabel->setText(tx("Selected class")); });
     classLabel->setBuddy(&category);
@@ -2776,6 +2901,7 @@ void Window::buildWorkbench()
         }
     });
     right->addWidget(quickClasses);
+    separateGroup(); // Decisions about the selected box
     auto *decisions = new QHBoxLayout;
     auto *approveButton = toolButton(approve, "Approve  Y");
     approveButton->setObjectName("approve");
@@ -2786,6 +2912,7 @@ void Window::buildWorkbench()
         decisions->addWidget(button);
     }
     right->addLayout(decisions);
+    separateGroup(); // Status of the whole image
     auto *reviewTools = new QHBoxLayout;
     reviewTools->addWidget(toolButton(markEmpty, "Empty  E"));
     reviewTools->addWidget(toolButton(reviewed, "Reviewed  R"));
@@ -2794,6 +2921,7 @@ void Window::buildWorkbench()
     rejectAllButton->setObjectName("rejectAllPending");
     rejectAllButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     right->addWidget(rejectAllButton);
+    separateGroup(); // Editing
     auto *editButtons = new QHBoxLayout;
     auto *deleteButton = toolButton(deleteBox, "Delete box");
     deleteButton->setObjectName("deleteBox");

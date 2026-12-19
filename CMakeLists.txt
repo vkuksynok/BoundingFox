@@ -18,7 +18,7 @@ add_library(annotator_core STATIC dataset.cpp batch_prediction.cpp workbench_que
             i18n.cpp translations_uk.cpp theme.cpp)
 target_include_directories(annotator_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(annotator_core PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Sql yaml-cpp Threads::Threads)
-add_library(boundingfox_window STATIC main.cpp class_editor.cpp quick_classes.cpp)
+add_library(boundingfox_window STATIC main.cpp box_cards.cpp class_editor.cpp quick_classes.cpp)
 target_link_libraries(boundingfox_window PUBLIC annotator_core)
 add_executable(BoundingFox entry.cpp annotator.qrc)
 target_link_libraries(BoundingFox PRIVATE boundingfox_window)

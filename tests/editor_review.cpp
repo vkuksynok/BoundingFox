@@ -1,3 +1,4 @@
+#include "box_cards.h"
 #include "editor.h"
 #include "i18n.h"
 #include "theme.h"
@@ -8,6 +9,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QFile>
+#include <QAbstractItemView>
 #include <QAction>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -15,6 +17,7 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressDialog>
@@ -505,6 +508,147 @@ void exerciseClasses(const QDir &dir, const QString &yaml)
     check(project.classes() == withoutFox, "unused class was not deleted");
 }
 
+void exerciseBoxCards(const QDir &dir, const QString &yaml)
+{
+    const auto path = dir.filePath("cards.sqlite");
+    check(Dataset::create(path, yaml), "box card fixture");
+    Dataset project(path);
+    auto image = project.images().first();
+    image.boxes.append({ 0, QRectF(8, 8, 20, 20), "manual" });
+    image.boxes.append({ 1, QRectF(60, 40, 30, 30), "manual" });
+    project.save(image);
+    const auto second = project.images().at(1);
+    project.addSuggestions(second.id, second.size,
+                           { { 0, QRectF(5, 5, 30, 30), "pending", "card-a", 0.7 },
+                             { 1, QRectF(60, 5, 30, 30), "pending", "card-b", 0.6 },
+                             { 1, QRectF(100, 5, 30, 30), "pending", "card-c", 0.5 } });
+    auto win = createEditor(path);
+    win->resize(1200, 900);
+    win->show();
+    win->activateWindow();
+    QTest::qWait(50);
+    auto *cards = dynamic_cast<BoxCards *>(win->findChild<QListWidget *>("boxList"));
+    auto *category = win->findChild<QComboBox *>("selectedClass");
+    auto *canvas = win->findChild<QGraphicsView *>();
+    check(cards && cards->count() == 2, "box cards missing");
+    using Action = BoxCards::Action;
+    const auto click = [&](int row, Action action) {
+        const auto area = cards->controlRect(row, action);
+        check(!area.isEmpty() && cards->viewport()->rect().contains(area), "card control missing or cut off");
+        QTest::mouseClick(cards->viewport(), Qt::LeftButton, Qt::NoModifier, area.center());
+    };
+    const auto stored = [&](int index = 0) { return Dataset(path).images().at(index).boxes; };
+    const auto drag = [&](const QPointF &from, const QPointF &to) {
+        const auto start = canvas->mapFromScene(from), end = canvas->mapFromScene(to);
+        QTest::mousePress(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(canvas->viewport(), end);
+        QTest::mouseRelease(canvas->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    };
+    const auto undo = [&] { QTest::keyClick(win.get(), Qt::Key_Z, Qt::ControlModifier); };
+    const auto pick = [&](int row, Qt::Key direction) {
+        click(row, Action::ChooseClass);
+        auto *picker = cards->findChild<QComboBox *>("cardClass");
+        check(picker && picker->view()->isVisible() && picker->count() == 2, "class list of a card did not open");
+        check(picker->currentData().toInt() == cards->card(row).category, "class list starts at a wrong class");
+        QTest::keyClick(picker->view(), direction);
+        QTest::keyClick(picker->view(), Qt::Key_Return);
+        check(!picker->isVisible(), "class list of a card stayed open");
+        win->activateWindow();
+    };
+
+    // The class changes on the card itself, without selecting the box first.
+    cards->setCurrentRow(0);
+    pick(1, Qt::Key_Up);
+    check(stored()[0].category == 0 && stored()[1].category == 0, "class not changed from the card");
+    check(cards->currentRow() == 1 && cards->item(1)->text().startsWith("cat"), "edited card not selected or stale");
+    undo();
+    check(stored()[1].category == 1, "class change from a card cannot be undone");
+
+    // In drawing mode the class chosen for the next box survives an edit on a card.
+    QTest::keyClick(win.get(), Qt::Key_B);
+    QTest::keyClick(win.get(), Qt::Key_2);
+    pick(0, Qt::Key_Down);
+    check(stored()[0].category == 1, "class not changed from the card while drawing");
+    undo();
+    category->setCurrentIndex(category->findData(1));
+    click(0, Action::Lock);
+    check(category->currentData().toInt() == 1, "a card control replaced the drawing class");
+    click(0, Action::Lock);
+    QTest::keyClick(win.get(), Qt::Key_B);
+
+    // A locked box can be selected but not moved, relabeled or deleted.
+    click(0, Action::Lock);
+    check(cards->card(0).locked && !cards->available(0, Action::Delete), "box not locked");
+    drag({ 18, 18 }, { 40, 40 });
+    check(cards->currentRow() == 0 && stored()[0].rect == QRectF(8, 8, 20, 20), "locked box moved");
+    drag({ 8, 8 }, { 2, 2 });
+    check(stored()[0].rect == QRectF(8, 8, 20, 20), "locked box resized");
+    QTest::keyClick(win.get(), Qt::Key_Delete);
+    QTest::keyClick(win.get(), Qt::Key_2);
+    click(0, Action::Delete);
+    click(0, Action::ChooseClass);
+    check(!cards->findChild<QComboBox *>("cardClass")->isVisible(), "class list opened for a locked box");
+    check(stored().size() == 2 && stored()[0].category == 0, "locked box edited");
+    check(category->currentData().toInt() == 0, "class selector does not match the locked box");
+    click(0, Action::Lock);
+    drag({ 18, 18 }, { 28, 28 });
+    check(stored()[0].rect != QRectF(8, 8, 20, 20), "unlocked box does not move");
+    undo();
+
+    // A hidden box leaves the canvas but stays in the project.
+    click(0, Action::Hide);
+    check(cards->card(0).hidden && cards->currentRow() == -1 && stored().size() == 2, "box not hidden");
+    drag({ 18, 18 }, { 28, 28 });
+    check(cards->currentRow() == -1 && stored()[0].rect == QRectF(8, 8, 20, 20), "hidden box still clickable");
+    bool asked = false;
+    QTimer::singleShot(0, [&] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            asked = true;
+            box->button(QMessageBox::No)->click();
+        }
+    });
+    QTest::keyClick(win.get(), Qt::Key_R);
+    check(asked && !Dataset(path).images().first().reviewed, "reviewing with a hidden box did not ask first");
+    win->activateWindow();
+    click(0, Action::Hide);
+    check(!cards->card(0).hidden, "box not shown again");
+
+    // The menu of a card duplicates its box.
+    QTimer::singleShot(0, [] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        for (auto *action : menu ? menu->actions() : QList<QAction *>())
+            if (action->data().toInt() == int(Action::Duplicate)) {
+                QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
+                break;
+            }
+    });
+    click(1, Action::Menu);
+    check(stored().size() == 3 && stored()[2].category == 1 && stored()[2].rect.size() == QSizeF(30, 30)
+              && stored()[2].rect != stored()[1].rect && cards->currentRow() == 2,
+          "box not duplicated from the card menu");
+    win->activateWindow();
+    QTest::qWait(30);
+    const auto trash = cards->controlRect(0, Action::Delete).center();
+    QTest::mouseClick(cards->viewport(), Qt::LeftButton, Qt::NoModifier, trash);
+    QTest::mouseDClick(cards->viewport(), Qt::LeftButton, Qt::NoModifier, trash);
+    check(stored().size() == 2 && stored()[0].category == 1, "double click deleted a wrong number of boxes");
+    undo();
+    check(stored().size() == 3 && stored()[0].rect == QRectF(8, 8, 20, 20), "deletion from a card cannot be undone");
+
+    // Suggestions are approved and rejected on their own cards.
+    QTest::keyClick(win.get(), Qt::Key_D);
+    check(cards->count() == 3 && cards->card(1).pending, "suggestion cards missing");
+    click(1, Action::Approve);
+    check(cards->currentRow() == 0 && !cards->card(1).pending, "approval on a card did not move on");
+    click(2, Action::Reject);
+    check(cards->item(2)->isHidden(), "rejected card still shown");
+    const auto left = stored(1);
+    const auto count = [&](const char *origin) {
+        return std::count_if(left.cbegin(), left.cend(), [&](const Box &box) { return box.origin == origin; });
+    };
+    check(count("approved") == 1 && count("pending") == 1, "decisions on cards not saved");
+}
+
 void exerciseVideo(const QStringList &args)
 {
     QSettings settings;
@@ -702,6 +846,7 @@ int main(int argc, char **argv)
         exerciseClasses(dir, yaml.fileName());
         exerciseHiddenClasses(dir, yaml.fileName());
         exerciseDrawClassAfterRefresh(dir, yaml.fileName());
+        exerciseBoxCards(dir, yaml.fileName());
         const auto db = dir.filePath("review.sqlite");
         check(Dataset::create(db, yaml.fileName()), "import failed");
         Dataset project(db);

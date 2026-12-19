@@ -22,6 +22,10 @@ struct Box {
     QString origin;
     QString suggestionKey = { };
     double confidence = -1;
+    // Editing aids for the current session. They are not stored in the project.
+    bool hidden = false;
+    bool locked = false;
+    bool isLocked() const { return locked && !suggestionOnly(); }
     bool suggestionOnly() const { return origin == "pending" || origin == "rejected"; }
 };
 
